@@ -7,7 +7,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.8.1");
+KPM_VERSION("1.8.2");
 KPM_LICENSE("GPL v2");
 
 #ifdef __NR_newfstatat
@@ -207,11 +207,9 @@ static void track_remove(int uid, int fd)
 static void generate_uptime_offset(void)
 {
     int dummy;
-    // Menggunakan alamat stack lokal + UID sebagai seed acak (tanpa library ktime.h)
     unsigned long seed = (unsigned long)&dummy;
     seed ^= (unsigned long)current_uid();
     seed = seed * 1103515245 + 12345;
-    // 1 minggu = 604800, 2 minggu = 1209600
     g_uptime_offset_sec = 604800 + (seed % 604800);
 }
 
@@ -613,7 +611,7 @@ __attribute__((used)) static void after_read(hook_fargs3_t *args, void *udata __
 __attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
     int fd = (int)syscall_argn(args, 0);
- struct track_ent *e;
+    struct track_ent *e;
     const char *src;
     size_t slen, count, pos;
     char __user *buf;
@@ -646,35 +644,57 @@ __attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata 
 #endif
 
 #ifdef __NR_clock_gettime
+__attribute__((used)) static void before_clock_gettime(hook_fargs2_t *args, void *udata __attribute__((unused)))
+{
+    if (!g_enabled || g_uptime_offset_sec == 0) return;
+    int clockid = (int)syscall_argn(args, 0);
+    if (clockid == 1 || clockid == 7) {
+        void __user *user_tp = (void __user *)syscall_argn(args, 1);
+        if (user_tp) {
+            args->local.data0 = (long)user_tp;
+            args->args[1] = (long)&args->local.data1;
+        }
+    }
+}
+
 __attribute__((used)) static void after_clock_gettime(hook_fargs2_t *args, void *udata __attribute__((unused))) 
 {
     if (!g_enabled || g_uptime_offset_sec == 0) return;
-    if ((long)args->ret != 0) return;
+    void __user *user_tp = (void __user *)args->local.data0;
+    if (!user_tp) return;
     int clockid = (int)syscall_argn(args, 0);
     if (clockid == 1 || clockid == 7) {
-        long tv_sec = 0;
-        void __user *tp = (void __user *)syscall_argn(args, 1);
-        if (compat_copy_from_user(&tv_sec, tp, sizeof(tv_sec)) == 0) {
-            tv_sec += g_uptime_offset_sec;
-            compat_copy_to_user(tp, &tv_sec, sizeof(tv_sec));
-        }
+        long *ktp = (long *)&args->local.data1;
+        ktp[0] += g_uptime_offset_sec;
+        compat_copy_to_user(user_tp, ktp, sizeof(long) * 2);
     }
 }
 #endif
 
 #ifdef __NR_clock_gettime64
+__attribute__((used)) static void before_clock_gettime64(hook_fargs2_t *args, void *udata __attribute__((unused)))
+{
+    if (!g_enabled || g_uptime_offset_sec == 0) return;
+    int clockid = (int)syscall_argn(args, 0);
+    if (clockid == 1 || clockid == 7) {
+        void __user *user_tp = (void __user *)syscall_argn(args, 1);
+        if (user_tp) {
+            args->local.data0 = (long)user_tp;
+            args->args[1] = (long)&args->local.data1;
+        }
+    }
+}
+
 __attribute__((used)) static void after_clock_gettime64(hook_fargs2_t *args, void *udata __attribute__((unused))) 
 {
     if (!g_enabled || g_uptime_offset_sec == 0) return;
-    if ((long)args->ret != 0) return;
+    void __user *user_tp = (void __user *)args->local.data0;
+    if (!user_tp) return;
     int clockid = (int)syscall_argn(args, 0);
     if (clockid == 1 || clockid == 7) {
-        long long tv_sec = 0;
-        void __user *tp = (void __user *)syscall_argn(args, 1);
-        if (compat_copy_from_user(&tv_sec, tp, sizeof(tv_sec)) == 0) {
-            tv_sec += g_uptime_offset_sec;
-            compat_copy_to_user(tp, &tv_sec, sizeof(tv_sec));
-        }
+        long *ktp = (long *)&args->local.data1;
+        ktp[0] += g_uptime_offset_sec;
+        compat_copy_to_user(user_tp, ktp, sizeof(long) * 2);
     }
 }
 #endif
@@ -808,10 +828,10 @@ __attribute__((used)) static long spoof_init(const char *args, const char *event
     hook_syscalln(__NR_uname, 1, NULL, after_uname, NULL);
     hook_syscalln(__NR_faccessat, 3, before_faccessat, NULL, NULL);
 #ifdef __NR_clock_gettime
-    hook_syscalln(__NR_clock_gettime, 2, NULL, after_clock_gettime, NULL);
+    hook_syscalln(__NR_clock_gettime, 2, before_clock_gettime, after_clock_gettime, NULL);
 #endif
 #ifdef __NR_clock_gettime64
-    hook_syscalln(__NR_clock_gettime64, 2, NULL, after_clock_gettime64, NULL);
+    hook_syscalln(__NR_clock_gettime64, 2, before_clock_gettime64, after_clock_gettime64, NULL);
 #endif
 #ifdef __NR_faccessat2
     hook_syscalln(__NR_faccessat2, 4, before_faccessat2, NULL, NULL);
@@ -836,10 +856,10 @@ __attribute__((used)) static long spoof_exit(void *reserved __attribute__((unuse
     unhook_syscalln(__NR_uname, NULL, after_uname);
     unhook_syscalln(__NR_faccessat, before_faccessat, NULL);
 #ifdef __NR_clock_gettime
-    unhook_syscalln(__NR_clock_gettime, NULL, after_clock_gettime);
+    unhook_syscalln(__NR_clock_gettime, before_clock_gettime, after_clock_gettime);
 #endif
 #ifdef __NR_clock_gettime64
-    unhook_syscalln(__NR_clock_gettime64, NULL, after_clock_gettime64);
+    unhook_syscalln(__NR_clock_gettime64, before_clock_gettime64, after_clock_gettime64);
 #endif
 #ifdef __NR_faccessat2
     unhook_syscalln(__NR_faccessat2, before_faccessat2, NULL);
