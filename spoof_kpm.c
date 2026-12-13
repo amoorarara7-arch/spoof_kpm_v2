@@ -1,4 +1,3 @@
-
 #include <compiler.h>
 #include <kpmodule.h>
 #include <hook.h>
@@ -8,7 +7,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.7.2");
+KPM_VERSION("1.7.3");
 KPM_LICENSE("GPL v2");
 
 #ifdef __NR_newfstatat
@@ -149,7 +148,7 @@ static char   fake_cpuinfo[2560];
 static size_t g_cpuinfo_len;
 
 // ==========================================
-// TRACKING TABLE (Menggunakan UID karena current_pid tidak tersedia)
+// TRACKING TABLE (Menggunakan UID)
 // ==========================================
 #define TRACK_CAP 512
 
@@ -177,7 +176,7 @@ static void track_add(int uid, int fd, int kind)
             empty = i;
         }
     }
-    if (empty < 0) empty = 0; /* evict */
+    if (empty < 0) empty = 0;
     g_track[empty].in_use = 1;
     g_track[empty].uid    = uid;
     g_track[empty].fd     = fd;
@@ -269,7 +268,7 @@ static void rebuild_spoof_buffers(void)
     g_updating = 0;
 }
 
-static void reply_user(char *__user out_msg, int outlen, const char *msg)
+__attribute__((used)) static void reply_user(char *__user out_msg, int outlen, const char *msg)
 {
     size_t len;
     if (!out_msg || outlen <= 0 || !msg) return;
@@ -278,7 +277,7 @@ static void reply_user(char *__user out_msg, int outlen, const char *msg)
     compat_copy_to_user(out_msg, msg, len);
 }
 
-static int parse_and_set_profile(const char *arg_str)
+__attribute__((used)) static int parse_and_set_profile(const char *arg_str)
 {
     const char *p = arg_str;
     int idx;
@@ -330,7 +329,7 @@ static int is_hidden_rom_str(const char *p)
     return 0;
 }
 
-static int is_hidden_rom_user_path(const char __user *filename)
+__attribute__((used)) static int is_hidden_rom_user_path(const char __user *filename)
 {
     char kfilename[256];
     if (!read_user_path(filename, kfilename, sizeof(kfilename))) return 0;
@@ -416,9 +415,8 @@ static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
     else if (is_build_prop_path(kfilename))                          *data0 = 1;
 }
 
-static void before_openat(hook_fargs4_t *args, void *udata)
+__attribute__((used)) static void before_openat(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     const char __user *filename;
     char kfilename[256];
     int app;
@@ -439,9 +437,8 @@ static void before_openat(hook_fargs4_t *args, void *udata)
     }
 }
 
-static void after_openat(hook_fargs4_t *args, void *udata)
+__attribute__((used)) static void after_openat(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     long fd = (long)args->ret;
     int kind = (int)args->local.data0;
     if (fd >= 0 && fd < 1024 && kind != 0) {
@@ -450,9 +447,8 @@ static void after_openat(hook_fargs4_t *args, void *udata)
 }
 
 #ifdef __NR_openat2
-static void before_openat2(hook_fargs4_t *args, void *udata)
+__attribute__((used)) static void before_openat2(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     const char __user *filename;
     char kfilename[256];
     int app;
@@ -473,9 +469,8 @@ static void before_openat2(hook_fargs4_t *args, void *udata)
     }
 }
 
-static void after_openat2(hook_fargs4_t *args, void *udata)
+__attribute__((used)) static void after_openat2(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     after_openat(args, NULL);
 }
 #endif
@@ -493,9 +488,8 @@ static int get_fake_src(int kind, const char **src, size_t *slen)
     }
 }
 
-static void before_read(hook_fargs3_t *args, void *udata)
+__attribute__((used)) static void before_read(hook_fargs3_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     int fd = (int)syscall_argn(args, 0);
     struct track_ent *e;
     const char *src;
@@ -532,9 +526,8 @@ static void before_read(hook_fargs3_t *args, void *udata)
     args->ret = copied;
 }
 
-static void after_read(hook_fargs3_t *args, void *udata)
+__attribute__((used)) static void after_read(hook_fargs3_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     int fd = (int)syscall_argn(args, 0);
     struct track_ent *e;
     long ret;
@@ -549,9 +542,8 @@ static void after_read(hook_fargs3_t *args, void *udata)
 }
 
 #ifdef KPM_NR_PREAD
-static void before_pread(hook_fargs4_t *args, void *udata)
+__attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     int fd = (int)syscall_argn(args, 0);
     struct track_ent *e;
     const char *src;
@@ -585,18 +577,16 @@ static void before_pread(hook_fargs4_t *args, void *udata)
 }
 #endif
 
-static void before_close(hook_fargs1_t *args, void *udata)
+__attribute__((used)) static void before_close(hook_fargs1_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     int fd = (int)syscall_argn(args, 0);
     if (fd >= 0 && fd < 1024) {
         track_remove((int)current_uid(), fd);
     }
 }
 
-static void after_uname(hook_fargs1_t *args, void *udata)
+__attribute__((used)) static void after_uname(hook_fargs1_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     long ret;
     struct my_utsname __user *name;
     char buf[65];
@@ -623,19 +613,7 @@ static void after_uname(hook_fargs1_t *args, void *udata)
     }
 }
 
-static void before_faccessat(hook_fargs3_t *args, void *udata)
+__attribute__((used)) static void before_faccessat(hook_fargs3_t *args, void *udata __attribute__((unused)))
 {
-    (void)udata;
     if (!g_enabled || !is_uid_app()) return;
-    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
-        args->skip_origin = 1;
-        args->ret = -2;
-    }
-}
-
-#ifdef __NR_faccessat2
-static void before_faccessat2(hook_fargs4_t *args, void *udata)
-{
-    (void)udata;
-    if (!g_enabled || !is_uid_app()) return;
-    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 
+    if (is_hidden_rom_user_path((const char __user *)sys 
