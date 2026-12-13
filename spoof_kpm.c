@@ -7,7 +7,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.7.4");
+KPM_VERSION("1.7.5");
 KPM_LICENSE("GPL v2");
 
 #ifdef __NR_newfstatat
@@ -616,12 +616,11 @@ __attribute__((used)) static void after_uname(hook_fargs1_t *args, void *udata _
 __attribute__((used)) static void before_faccessat(hook_fargs3_t *args, void *udata __attribute__((unused)))
 {
     if (!g_enabled || !is_uid_app()) return;
-    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1) 
-))) {
-                args->skip_origin = 1;
-                args->ret = -2;
-            }
-        }
+    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
+        args->skip_origin = 1;
+        args->ret = -2;
+    }
+}
 
 #ifdef __NR_faccessat2
 __attribute__((used)) static void before_faccessat2(hook_fargs4_t *args, void *udata __attribute__((unused)))
