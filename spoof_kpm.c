@@ -617,3 +617,124 @@ __attribute__((used)) static void before_faccessat(hook_fargs3_t *args, void *ud
 {
     if (!g_enabled || !is_uid_app()) return;
     if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1) 
+))) {
+                args->skip_origin = 1;
+                args->ret = -2;
+            }
+        }
+
+#ifdef __NR_faccessat2
+__attribute__((used)) static void before_faccessat2(hook_fargs4_t *args, void *udata __attribute__((unused)))
+{
+    if (!g_enabled || !is_uid_app()) return;
+    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
+        args->skip_origin = 1;
+        args->ret = -2;
+    }
+}
+#endif
+
+#ifdef KPM_NR_FSTATAT
+__attribute__((used)) static void before_fstatat(hook_fargs4_t *args, void *udata __attribute__((unused)))
+{
+    if (!g_enabled || !is_uid_app()) return;
+    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
+        args->skip_origin = 1;
+        args->ret = -2;
+    }
+}
+#endif
+
+// ==========================================
+// CTL & LIFECYCLE
+// ==========================================
+__attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user out_msg, int outlen)
+{
+    if (!ctl_args) { reply_user(out_msg, outlen, "ERR: empty args"); return -1; }
+
+    if (my_streq(ctl_args, "on"))  { g_enabled = 1; reply_user(out_msg, outlen, "spoof: ON");  return 0; }
+    if (my_streq(ctl_args, "off")) { g_enabled = 0; reply_user(out_msg, outlen, "spoof: OFF"); return 0; }
+
+    if (my_streq(ctl_args, "status")) {
+        char msg[256];
+        msg[0] = '\0';
+        my_strlcat(msg, g_enabled ? "ON|" : "OFF|", sizeof(msg));
+        my_strlcat(msg, g_brand, sizeof(msg));
+        my_strlcat(msg, "|", sizeof(msg));
+        my_strlcat(msg, g_model, sizeof(msg));
+        my_strlcat(msg, "|", sizeof(msg));
+        my_strlcat(msg, g_soc_machine, sizeof(msg));
+        my_strlcat(msg, g_block_vendor_camera ? "|cam=on" : "|cam=off", sizeof(msg));
+        reply_user(out_msg, outlen, msg);
+        return 0;
+    }
+
+    if (my_streq(ctl_args, "camera-block on"))  { g_block_vendor_camera = 1; reply_user(out_msg, outlen, "OK"); return 0; }
+    if (my_streq(ctl_args, "camera-block off")) { g_block_vendor_camera = 0; reply_user(out_msg, outlen, "OK"); return 0; }
+
+    if (my_strncmp(ctl_args, "set|", 4) == 0) {
+        if (parse_and_set_profile(ctl_args + 4) == 0) {
+            g_enabled = 1;
+            reply_user(out_msg, outlen, "OK");
+            return 0;
+        }
+        reply_user(out_msg, outlen, "ERR: bad format");
+        return -1;
+    }
+
+    reply_user(out_msg, outlen, "ERR: unknown cmd");
+    return -1;
+}
+
+__attribute__((used)) static long spoof_init(const char *args, const char *event __attribute__((unused)), void *reserved __attribute__((unused)))
+{
+    rebuild_spoof_buffers();
+    if (args && my_strncmp(args, "set|", 4) == 0) {
+        parse_and_set_profile(args + 4);
+    }
+
+    hook_syscalln(__NR_openat, 4, before_openat, after_openat, NULL);
+#ifdef __NR_openat2
+    hook_syscalln(__NR_openat2, 4, before_openat2, after_openat2, NULL);
+#endif
+    hook_syscalln(__NR_read, 3, before_read, after_read, NULL);
+#ifdef KPM_NR_PREAD
+    hook_syscalln(KPM_NR_PREAD, 4, before_pread, NULL, NULL);
+#endif
+    hook_syscalln(__NR_close, 1, before_close, NULL, NULL);
+    hook_syscalln(__NR_uname, 1, NULL, after_uname, NULL);
+    hook_syscalln(__NR_faccessat, 3, before_faccessat, NULL, NULL);
+#ifdef __NR_faccessat2
+    hook_syscalln(__NR_faccessat2, 4, before_faccessat2, NULL, NULL);
+#endif
+#ifdef KPM_NR_FSTATAT
+    hook_syscalln(KPM_NR_FSTATAT, 4, before_fstatat, NULL, NULL);
+#endif
+    return 0;
+}
+
+__attribute__((used)) static long spoof_exit(void *reserved __attribute__((unused)))
+{
+    unhook_syscalln(__NR_openat, before_openat, after_openat);
+#ifdef __NR_openat2
+    unhook_syscalln(__NR_openat2, before_openat2, after_openat2);
+#endif
+    unhook_syscalln(__NR_read, before_read, after_read);
+#ifdef KPM_NR_PREAD
+    unhook_syscalln(KPM_NR_PREAD, before_pread, NULL);
+#endif
+    unhook_syscalln(__NR_close, before_close, NULL);
+    unhook_syscalln(__NR_uname, NULL, after_uname);
+    unhook_syscalln(__NR_faccessat, before_faccessat, NULL);
+#ifdef __NR_faccessat2
+    unhook_syscalln(__NR_faccessat2, before_faccessat2, NULL);
+#endif
+#ifdef KPM_NR_FSTATAT
+    unhook_syscalln(KPM_NR_FSTATAT, before_fstatat, NULL);
+#endif
+    return 0;
+}
+
+KPM_INIT(spoof_init);
+KPM_CTL0(spoof_ctl0);
+KPM_EXIT(spoof_exit);
