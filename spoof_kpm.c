@@ -5,9 +5,10 @@
 #include <kputils.h>
 #include <linux/uaccess.h>
 #include <uapi/asm-generic/unistd.h>
+#include <linux/ktime.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.7.5");
+KPM_VERSION("1.8.0");
 KPM_LICENSE("GPL v2");
 
 #ifdef __NR_newfstatat
@@ -123,6 +124,7 @@ struct my_utsname {
 static int  g_enabled               = 1;
 static volatile int g_updating      = 0;
 static int  g_block_vendor_camera   = 0;
+static long g_uptime_offset_sec     = 0;
 
 static char g_brand[64]        = "Xiaomi";
 static char g_model[64]        = "Redmi Note 7";
@@ -201,8 +203,16 @@ static void track_remove(int uid, int fd)
 }
 
 // ==========================================
-// BUFFER REBUILD
+// BUFFER REBUILD & RANDOM UPTIME
 // ==========================================
+static void generate_uptime_offset(void)
+{
+    unsigned long seed = (unsigned long)ktime_get_ns();
+    seed = seed * 1103515245 + 12345;
+    // 1 minggu = 604800, 2 minggu = 1209600. Random range = 604800.
+    g_uptime_offset_sec = 604800 + (seed % 604800);
+}
+
 static void rebuild_spoof_buffers(void)
 {
     int core;
@@ -412,6 +422,7 @@ static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
     else if (my_streq(kfilename, "/sys/devices/soc0/machine"))       *data0 = 4;
     else if (my_streq(kfilename, "/sys/devices/soc0/soc_id"))        *data0 = 5;
     else if (my_streq(kfilename, "/proc/cpuinfo"))                   *data0 = 6;
+    else if (my_streq(kfilename, "/proc/uptime"))                    *data0 = 8; // Tambahan untuk Uptime
     else if (is_build_prop_path(kfilename))                          *data0 = 1;
 }
 
@@ -502,7 +513,7 @@ __attribute__((used)) static void before_read(hook_fargs3_t *args, void *udata _
     if (!e) return;
     if (!g_enabled || g_updating) { track_remove((int)current_uid(), fd); return; }
 
-    if (e->kind == 7) return;
+    if (e->kind == 7 || e->kind == 8) return;
     if (!get_fake_src(e->kind, &src, &slen)) return;
 
     buf   = (char __user *)syscall_argn(args, 1);
@@ -531,14 +542,69 @@ __attribute__((used)) static void after_read(hook_fargs3_t *args, void *udata __
     int fd = (int)syscall_argn(args, 0);
     struct track_ent *e;
     long ret;
+    char __user *buf;
 
     if (fd < 0 || fd >= 1024) return;
     e = track_find((int)current_uid(), fd);
-    if (!e || e->kind != 7 || !g_enabled) return;
+    if (!e || !g_enabled) return;
 
     ret = (long)args->ret;
     if (ret <= 0) return;
-    mask_mounts((char __user *)syscall_argn(args, 1), ret);
+    buf = (char __user *)syscall_argn(args, 1);
+
+    if (e->kind == 7) {
+        mask_mounts(buf, ret);
+        return;
+    }
+
+    if (e->kind == 8) {
+        char kbuf[64];
+        char newbuf[64];
+        long copied = compat_strncpy_from_user(kbuf, buf, ret > 63 ? 63 : ret);
+        if (copied > 0) {
+            kbuf[copied] = '\0';
+            long sec = 0, frac = 0;
+            int i = 0;
+            while (kbuf[i] >= '0' && kbuf[i] <= '9') {
+                sec = sec * 10 + (kbuf[i] - '0');
+                i++;
+            }
+            if (kbuf[i] == '.') {
+                i++;
+                int m = 10;
+                while (kbuf[i] >= '0' && kbuf[i] <= '9') {
+                    frac = frac * m + (kbuf[i] - '0');
+                    m *= 10;
+                    i++;
+                }
+                while (kbuf[i] >= '0' && kbuf[i] <= '9') i++;
+            }
+            sec += g_uptime_offset_sec;
+
+            char num[32];
+            int n = 0;
+            if (sec == 0) num[n++] = '0';
+            while (sec > 0) {
+                num[n++] = '0' + (sec % 10);
+                sec /= 10;
+            }
+            int j = 0;
+            while (n > 0) {
+                newbuf[j++] = num[--n];
+            }
+            newbuf[j++] = '.';
+            newbuf[j++] = '0' + (frac / 10);
+            newbuf[j++] = '0' + (frac % 10);
+            while (kbuf[i]) {
+                newbuf[j++] = kbuf[i++];
+            }
+            newbuf[j] = '\0';
+            int count = (int)syscall_argn(args, 2);
+            if (j > count) j = count;
+            compat_copy_to_user(buf, newbuf, j);
+            args->ret = j;
+        }
+    }
 }
 
 #ifdef KPM_NR_PREAD
@@ -554,7 +620,7 @@ __attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata 
     if (fd < 0 || fd >= 1024) return;
     e = track_find((int)current_uid(), fd);
     if (!e || !g_enabled || g_updating) return;
-    if (e->kind == 7) return; 
+    if (e->kind == 7 || e->kind == 8) return; 
     if (!get_fake_src(e->kind, &src, &slen)) return;
 
     buf   = (char __user *)syscall_argn(args, 1);
@@ -574,6 +640,40 @@ __attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata 
 
     args->skip_origin = 1;
     args->ret = copied;
+}
+#endif
+
+#ifdef __NR_clock_gettime
+__attribute__((used)) static void after_clock_gettime(hook_fargs2_t *args, void *udata __attribute__((unused))) 
+{
+    if (!g_enabled || g_uptime_offset_sec == 0) return;
+    if ((long)args->ret != 0) return;
+    int clockid = (int)syscall_argn(args, 0);
+    if (clockid == 1 || clockid == 7) {
+        long tv_sec = 0;
+        void __user *tp = (void __user *)syscall_argn(args, 1);
+        if (compat_copy_from_user(&tv_sec, tp, sizeof(tv_sec)) == 0) {
+            tv_sec += g_uptime_offset_sec;
+            compat_copy_to_user(tp, &tv_sec, sizeof(tv_sec));
+        }
+    }
+}
+#endif
+
+#ifdef __NR_clock_gettime64
+__attribute__((used)) static void after_clock_gettime64(hook_fargs2_t *args, void *udata __attribute__((unused))) 
+{
+    if (!g_enabled || g_uptime_offset_sec == 0) return;
+    if ((long)args->ret != 0) return;
+    int clockid = (int)syscall_argn(args, 0);
+    if (clockid == 1 || clockid == 7) {
+        long long tv_sec = 0;
+        void __user *tp = (void __user *)syscall_argn(args, 1);
+        if (compat_copy_from_user(&tv_sec, tp, sizeof(tv_sec)) == 0) {
+            tv_sec += g_uptime_offset_sec;
+            compat_copy_to_user(tp, &tv_sec, sizeof(tv_sec));
+        }
+    }
 }
 #endif
 
@@ -664,6 +764,7 @@ __attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user 
         my_strlcat(msg, "|", sizeof(msg));
         my_strlcat(msg, g_soc_machine, sizeof(msg));
         my_strlcat(msg, g_block_vendor_camera ? "|cam=on" : "|cam=off", sizeof(msg));
+        my_strlcat(msg, "|uptime=on", sizeof(msg));
         reply_user(out_msg, outlen, msg);
         return 0;
     }
@@ -687,6 +788,7 @@ __attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user 
 
 __attribute__((used)) static long spoof_init(const char *args, const char *event __attribute__((unused)), void *reserved __attribute__((unused)))
 {
+    generate_uptime_offset();
     rebuild_spoof_buffers();
     if (args && my_strncmp(args, "set|", 4) == 0) {
         parse_and_set_profile(args + 4);
@@ -703,6 +805,12 @@ __attribute__((used)) static long spoof_init(const char *args, const char *event
     hook_syscalln(__NR_close, 1, before_close, NULL, NULL);
     hook_syscalln(__NR_uname, 1, NULL, after_uname, NULL);
     hook_syscalln(__NR_faccessat, 3, before_faccessat, NULL, NULL);
+#ifdef __NR_clock_gettime
+    hook_syscalln(__NR_clock_gettime, 2, NULL, after_clock_gettime, NULL);
+#endif
+#ifdef __NR_clock_gettime64
+    hook_syscalln(__NR_clock_gettime64, 2, NULL, after_clock_gettime64, NULL);
+#endif
 #ifdef __NR_faccessat2
     hook_syscalln(__NR_faccessat2, 4, before_faccessat2, NULL, NULL);
 #endif
@@ -725,6 +833,12 @@ __attribute__((used)) static long spoof_exit(void *reserved __attribute__((unuse
     unhook_syscalln(__NR_close, before_close, NULL);
     unhook_syscalln(__NR_uname, NULL, after_uname);
     unhook_syscalln(__NR_faccessat, before_faccessat, NULL);
+#ifdef __NR_clock_gettime
+    unhook_syscalln(__NR_clock_gettime, NULL, after_clock_gettime);
+#endif
+#ifdef __NR_clock_gettime64
+    unhook_syscalln(__NR_clock_gettime64, NULL, after_clock_gettime64);
+#endif
 #ifdef __NR_faccessat2
     unhook_syscalln(__NR_faccessat2, before_faccessat2, NULL);
 #endif
