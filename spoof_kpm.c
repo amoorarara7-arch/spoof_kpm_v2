@@ -7,7 +7,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.7.0");
+KPM_VERSION("1.7.1");
 KPM_LICENSE("GPL v2");
 
 #ifdef __NR_newfstatat
@@ -90,7 +90,6 @@ static void my_strlcat(char *dst, const char *src, size_t size)
     my_strlcpy(dst + dlen, src, size - dlen);
 }
 
-// Helper: apakah path berada di mount sistem (bukan /data, /sdcard, dll.)
 static int is_system_path(const char *p)
 {
     if (p[0] != '/') return 0;
@@ -123,7 +122,7 @@ struct my_utsname {
 
 static int  g_enabled               = 1;
 static volatile int g_updating      = 0;
-static int  g_block_vendor_camera   = 0;   // opt-in, default OFF
+static int  g_block_vendor_camera   = 0;
 
 static char g_brand[64]        = "Xiaomi";
 static char g_model[64]        = "Redmi Note 7";
@@ -149,11 +148,7 @@ static char   fake_cpuinfo[2560];
 static size_t g_cpuinfo_len;
 
 // ==========================================
-// TRACKING TABLE: (pid, fd) -> kind/offset
-// Ukuran 512 cukup untuk penggunaan realistis.
-// Tidak pakai lock (KPM batasan) — race sangat jarang karena
-// operasi O(n) cepat dan sinkronisasi hook syscall jarang overlap
-// pada pasangan (pid,fd) yang sama.
+// TRACKING TABLE
 // ==========================================
 #define TRACK_CAP 512
 
@@ -161,7 +156,7 @@ struct track_ent {
     int    in_use;
     int    pid;
     int    fd;
-    int    kind;      // 1=bp 2=ver 3=sn 4=machine 5=id 6=cpuinfo 7=mounts
+    int    kind;
     size_t offset;
 };
 
@@ -282,7 +277,6 @@ static void reply_user(char *__user out_msg, int outlen, const char *msg)
     compat_copy_to_user(out_msg, msg, len);
 }
 
-// Format: brand|model|device|ver|fp|krel[|soc_serial[|soc_machine[|soc_id]]]
 static int parse_and_set_profile(const char *arg_str)
 {
     const char *p = arg_str;
@@ -320,17 +314,15 @@ static int read_user_path(const char __user *filename, char *kbuf, size_t size)
 }
 
 // ==========================================
-// MATCHERS (diperketat)
+// MATCHERS
 // ==========================================
 static int is_hidden_rom_str(const char *p)
 {
-    // Hanya dalam path sistem
     if (is_system_path(p)) {
         if (my_strstr(p, "/addon.d"))    return 1;
         if (my_strstr(p, "/nad-"))       return 1;
         if (my_strstr(p, "/wlfx0recovery")) return 1;
     }
-    // String unik, aman substring
     if (my_strstr(p, "custom-livedisplay")) return 1;
     if (my_strstr(p, "/CustomDoze"))        return 1;
     if (my_strstr(p, "/XiaomiParts"))       return 1;
@@ -393,16 +385,15 @@ static void mask_mounts(char __user *buf, long ret)
 }
 
 // ==========================================
-// HOOK: openat (dan openat2 jika ada)
+// HOOK: openat
 // ==========================================
 static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
 {
-    // local_data0_ptr = &args->local.data0
     int *data0 = (int *)local_data0_ptr;
     *data0 = 0;
 
     if (app && is_hidden_rom_str(kfilename)) {
-        *data0 = -2; // sentinel untuk ENOENT
+        *data0 = -2; 
         return;
     }
     if (app && g_block_vendor_camera &&
@@ -416,7 +407,7 @@ static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
         my_streq(kfilename, "mounts") || my_streq(kfilename, "mountinfo"))) {
         *data0 = 7; return;
     }
-    if (my_streq(kfilename, "/proc/version"))                     *data0 = 2;
+    if (my_streq(kfilename, "/proc/version"))                        *data0 = 2;
     else if (my_streq(kfilename, "/sys/devices/soc0/serial_number")) *data0 = 3;
     else if (my_streq(kfilename, "/sys/devices/soc0/machine"))       *data0 = 4;
     else if (my_streq(kfilename, "/sys/devices/soc0/soc_id"))        *data0 = 5;
@@ -442,7 +433,7 @@ static void before_openat(hook_fargs4_t *args, void *udata)
     if ((int)args->local.data0 == -2) {
         args->skip_origin = 1;
         args->ret = -2;
-        args->local.data0 = 0; // tidak dilacak
+        args->local.data0 = 0;
     }
 }
 
@@ -451,7 +442,8 @@ static void after_openat(hook_fargs4_t *args, void *udata)
     long fd = (long)args->ret;
     int kind = (int)args->local.data0;
     if (fd >= 0 && fd < 1024 && kind != 0) {
-        track_add((int)current->tgid, (int)fd, kind);
+        // Perbaikan: current->tgid diganti current_pid()
+        track_add((int)current_pid(), (int)fd, kind);
     }
 }
 
@@ -509,11 +501,11 @@ static void before_read(hook_fargs3_t *args, void *udata)
     int copied;
 
     if (fd < 0 || fd >= 1024) return;
-    e = track_find((int)current->tgid, fd);
+    // Perbaikan: current->tgid diganti current_pid()
+    e = track_find((int)current_pid(), fd);
     if (!e) return;
-    if (!g_enabled || g_updating) { track_remove((int)current->tgid, fd); return; }
+    if (!g_enabled || g_updating) { track_remove((int)current_pid(), fd); return; }
 
-    // kind 7 (mounts) ditangani di after_read — butuh data asli
     if (e->kind == 7) return;
     if (!get_fake_src(e->kind, &src, &slen)) return;
 
@@ -531,7 +523,7 @@ static void before_read(hook_fargs3_t *args, void *udata)
     if (count > rem) count = rem;
 
     copied = compat_copy_to_user(buf, src + off, count);
-    if (copied <= 0) return; // gagal, biarkan read asli
+    if (copied <= 0) return;
 
     e->offset = off + (size_t)copied;
     args->skip_origin = 1;
@@ -545,7 +537,8 @@ static void after_read(hook_fargs3_t *args, void *udata)
     long ret;
 
     if (fd < 0 || fd >= 1024) return;
-    e = track_find((int)current->tgid, fd);
+    // Perbaikan: current->tgid diganti current_pid()
+    e = track_find((int)current_pid(), fd);
     if (!e || e->kind != 7 || !g_enabled) return;
 
     ret = (long)args->ret;
@@ -564,9 +557,10 @@ static void before_pread(hook_fargs4_t *args, void *udata)
     int copied;
 
     if (fd < 0 || fd >= 1024) return;
-    e = track_find((int)current->tgid, fd);
+    // Perbaikan: current->tgid diganti current_pid()
+    e = track_find((int)current_pid(), fd);
     if (!e || !g_enabled || g_updating) return;
-    if (e->kind == 7) return;   // pread pada /proc/.../mounts jarang, skip
+    if (e->kind == 7) return; 
     if (!get_fake_src(e->kind, &src, &slen)) return;
 
     buf   = (char __user *)syscall_argn(args, 1);
@@ -593,7 +587,8 @@ static void before_close(hook_fargs1_t *args, void *udata)
 {
     int fd = (int)syscall_argn(args, 0);
     if (fd >= 0 && fd < 1024) {
-        track_remove((int)current->tgid, fd);
+        // Perbaikan: current->tgid diganti current_pid()
+        track_remove((int)current_pid(), fd);
     }
 }
 
@@ -615,4 +610,19 @@ static void after_uname(hook_fargs1_t *args, void *udata)
         size_t i, len = my_strlen(g_krelease);
         if (len > 64) len = 64;
         for (i = 0; i < 65; i++) buf[i] = 0;
-        for (i = 0; i < len; i++) buf[i] = g_krelease[i]
+        // Perbaikan: tambahkan titik koma (;) di akhir for
+        for (i = 0; i < len; i++) buf[i] = g_krelease[i];
+        compat_copy_to_user(name->release, buf, sizeof(buf));
+    }
+    {
+        const char *v = "#1 SMP PREEMPT";
+        size_t i, len = my_strlen(v);
+        for (i = 0; i < 65; i++) buf[i] = 0;
+        for (i = 0; i < len && i < 64; i++) buf[i] = v[i];
+        compat_copy_to_user(name->version, buf, sizeof(buf));
+    }
+}
+
+// ==========================================
+// HOOK: faccessat / faccessat2 / fstatat
+// ======================================
