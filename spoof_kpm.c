@@ -5,10 +5,9 @@
 #include <kputils.h>
 #include <linux/uaccess.h>
 #include <uapi/asm-generic/unistd.h>
-#include <linux/ktime.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.8.0");
+KPM_VERSION("1.8.1");
 KPM_LICENSE("GPL v2");
 
 #ifdef __NR_newfstatat
@@ -207,9 +206,12 @@ static void track_remove(int uid, int fd)
 // ==========================================
 static void generate_uptime_offset(void)
 {
-    unsigned long seed = (unsigned long)ktime_get_ns();
+    int dummy;
+    // Menggunakan alamat stack lokal + UID sebagai seed acak (tanpa library ktime.h)
+    unsigned long seed = (unsigned long)&dummy;
+    seed ^= (unsigned long)current_uid();
     seed = seed * 1103515245 + 12345;
-    // 1 minggu = 604800, 2 minggu = 1209600. Random range = 604800.
+    // 1 minggu = 604800, 2 minggu = 1209600
     g_uptime_offset_sec = 604800 + (seed % 604800);
 }
 
@@ -422,7 +424,7 @@ static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
     else if (my_streq(kfilename, "/sys/devices/soc0/machine"))       *data0 = 4;
     else if (my_streq(kfilename, "/sys/devices/soc0/soc_id"))        *data0 = 5;
     else if (my_streq(kfilename, "/proc/cpuinfo"))                   *data0 = 6;
-    else if (my_streq(kfilename, "/proc/uptime"))                    *data0 = 8; // Tambahan untuk Uptime
+    else if (my_streq(kfilename, "/proc/uptime"))                    *data0 = 8;
     else if (is_build_prop_path(kfilename))                          *data0 = 1;
 }
 
@@ -611,7 +613,7 @@ __attribute__((used)) static void after_read(hook_fargs3_t *args, void *udata __
 __attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
     int fd = (int)syscall_argn(args, 0);
-    struct track_ent *e;
+ struct track_ent *e;
     const char *src;
     size_t slen, count, pos;
     char __user *buf;
