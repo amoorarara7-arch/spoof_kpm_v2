@@ -1,3 +1,4 @@
+
 #include <compiler.h>
 #include <kpmodule.h>
 #include <hook.h>
@@ -7,7 +8,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.7.1");
+KPM_VERSION("1.7.2");
 KPM_LICENSE("GPL v2");
 
 #ifdef __NR_newfstatat
@@ -148,13 +149,13 @@ static char   fake_cpuinfo[2560];
 static size_t g_cpuinfo_len;
 
 // ==========================================
-// TRACKING TABLE
+// TRACKING TABLE (Menggunakan UID karena current_pid tidak tersedia)
 // ==========================================
 #define TRACK_CAP 512
 
 struct track_ent {
     int    in_use;
-    int    pid;
+    int    uid;
     int    fd;
     int    kind;
     size_t offset;
@@ -162,12 +163,12 @@ struct track_ent {
 
 static struct track_ent g_track[TRACK_CAP];
 
-static void track_add(int pid, int fd, int kind)
+static void track_add(int uid, int fd, int kind)
 {
     int i, empty = -1;
     for (i = 0; i < TRACK_CAP; i++) {
         if (g_track[i].in_use) {
-            if (g_track[i].pid == pid && g_track[i].fd == fd) {
+            if (g_track[i].uid == uid && g_track[i].fd == fd) {
                 g_track[i].kind = kind;
                 g_track[i].offset = 0;
                 return;
@@ -178,25 +179,25 @@ static void track_add(int pid, int fd, int kind)
     }
     if (empty < 0) empty = 0; /* evict */
     g_track[empty].in_use = 1;
-    g_track[empty].pid    = pid;
+    g_track[empty].uid    = uid;
     g_track[empty].fd     = fd;
     g_track[empty].kind   = kind;
     g_track[empty].offset = 0;
 }
 
-static struct track_ent *track_find(int pid, int fd)
+static struct track_ent *track_find(int uid, int fd)
 {
     int i;
     for (i = 0; i < TRACK_CAP; i++) {
-        if (g_track[i].in_use && g_track[i].pid == pid && g_track[i].fd == fd)
+        if (g_track[i].in_use && g_track[i].uid == uid && g_track[i].fd == fd)
             return &g_track[i];
     }
     return NULL;
 }
 
-static void track_remove(int pid, int fd)
+static void track_remove(int uid, int fd)
 {
-    struct track_ent *e = track_find(pid, fd);
+    struct track_ent *e = track_find(uid, fd);
     if (e) e->in_use = 0;
 }
 
@@ -385,7 +386,7 @@ static void mask_mounts(char __user *buf, long ret)
 }
 
 // ==========================================
-// HOOK: openat
+// HOOKS
 // ==========================================
 static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
 {
@@ -417,6 +418,7 @@ static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
 
 static void before_openat(hook_fargs4_t *args, void *udata)
 {
+    (void)udata;
     const char __user *filename;
     char kfilename[256];
     int app;
@@ -439,17 +441,18 @@ static void before_openat(hook_fargs4_t *args, void *udata)
 
 static void after_openat(hook_fargs4_t *args, void *udata)
 {
+    (void)udata;
     long fd = (long)args->ret;
     int kind = (int)args->local.data0;
     if (fd >= 0 && fd < 1024 && kind != 0) {
-        // Perbaikan: current->tgid diganti current_pid()
-        track_add((int)current_pid(), (int)fd, kind);
+        track_add((int)current_uid(), (int)fd, kind);
     }
 }
 
 #ifdef __NR_openat2
 static void before_openat2(hook_fargs4_t *args, void *udata)
 {
+    (void)udata;
     const char __user *filename;
     char kfilename[256];
     int app;
@@ -469,15 +472,14 @@ static void before_openat2(hook_fargs4_t *args, void *udata)
         args->local.data0 = 0;
     }
 }
+
 static void after_openat2(hook_fargs4_t *args, void *udata)
 {
-    after_openat(args, udata);
+    (void)udata;
+    after_openat(args, NULL);
 }
 #endif
 
-// ==========================================
-// HOOK: read / pread64
-// ==========================================
 static int get_fake_src(int kind, const char **src, size_t *slen)
 {
     switch (kind) {
@@ -493,6 +495,7 @@ static int get_fake_src(int kind, const char **src, size_t *slen)
 
 static void before_read(hook_fargs3_t *args, void *udata)
 {
+    (void)udata;
     int fd = (int)syscall_argn(args, 0);
     struct track_ent *e;
     const char *src;
@@ -501,10 +504,9 @@ static void before_read(hook_fargs3_t *args, void *udata)
     int copied;
 
     if (fd < 0 || fd >= 1024) return;
-    // Perbaikan: current->tgid diganti current_pid()
-    e = track_find((int)current_pid(), fd);
+    e = track_find((int)current_uid(), fd);
     if (!e) return;
-    if (!g_enabled || g_updating) { track_remove((int)current_pid(), fd); return; }
+    if (!g_enabled || g_updating) { track_remove((int)current_uid(), fd); return; }
 
     if (e->kind == 7) return;
     if (!get_fake_src(e->kind, &src, &slen)) return;
@@ -532,13 +534,13 @@ static void before_read(hook_fargs3_t *args, void *udata)
 
 static void after_read(hook_fargs3_t *args, void *udata)
 {
+    (void)udata;
     int fd = (int)syscall_argn(args, 0);
     struct track_ent *e;
     long ret;
 
     if (fd < 0 || fd >= 1024) return;
-    // Perbaikan: current->tgid diganti current_pid()
-    e = track_find((int)current_pid(), fd);
+    e = track_find((int)current_uid(), fd);
     if (!e || e->kind != 7 || !g_enabled) return;
 
     ret = (long)args->ret;
@@ -549,6 +551,7 @@ static void after_read(hook_fargs3_t *args, void *udata)
 #ifdef KPM_NR_PREAD
 static void before_pread(hook_fargs4_t *args, void *udata)
 {
+    (void)udata;
     int fd = (int)syscall_argn(args, 0);
     struct track_ent *e;
     const char *src;
@@ -557,8 +560,7 @@ static void before_pread(hook_fargs4_t *args, void *udata)
     int copied;
 
     if (fd < 0 || fd >= 1024) return;
-    // Perbaikan: current->tgid diganti current_pid()
-    e = track_find((int)current_pid(), fd);
+    e = track_find((int)current_uid(), fd);
     if (!e || !g_enabled || g_updating) return;
     if (e->kind == 7) return; 
     if (!get_fake_src(e->kind, &src, &slen)) return;
@@ -585,21 +587,20 @@ static void before_pread(hook_fargs4_t *args, void *udata)
 
 static void before_close(hook_fargs1_t *args, void *udata)
 {
+    (void)udata;
     int fd = (int)syscall_argn(args, 0);
     if (fd >= 0 && fd < 1024) {
-        // Perbaikan: current->tgid diganti current_pid()
-        track_remove((int)current_pid(), fd);
+        track_remove((int)current_uid(), fd);
     }
 }
 
-// ==========================================
-// HOOK: uname
-// ==========================================
 static void after_uname(hook_fargs1_t *args, void *udata)
 {
+    (void)udata;
     long ret;
     struct my_utsname __user *name;
     char buf[65];
+    size_t i, len;
 
     if (!g_enabled) return;
     ret = (long)args->ret;
@@ -607,22 +608,34 @@ static void after_uname(hook_fargs1_t *args, void *udata)
     if (ret != 0 || !name) return;
 
     if (g_krelease[0]) {
-        size_t i, len = my_strlen(g_krelease);
+        len = my_strlen(g_krelease);
         if (len > 64) len = 64;
         for (i = 0; i < 65; i++) buf[i] = 0;
-        // Perbaikan: tambahkan titik koma (;) di akhir for
         for (i = 0; i < len; i++) buf[i] = g_krelease[i];
         compat_copy_to_user(name->release, buf, sizeof(buf));
     }
     {
         const char *v = "#1 SMP PREEMPT";
-        size_t i, len = my_strlen(v);
+        len = my_strlen(v);
         for (i = 0; i < 65; i++) buf[i] = 0;
         for (i = 0; i < len && i < 64; i++) buf[i] = v[i];
         compat_copy_to_user(name->version, buf, sizeof(buf));
     }
 }
 
-// ==========================================
-// HOOK: faccessat / faccessat2 / fstatat
-// ======================================
+static void before_faccessat(hook_fargs3_t *args, void *udata)
+{
+    (void)udata;
+    if (!g_enabled || !is_uid_app()) return;
+    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
+        args->skip_origin = 1;
+        args->ret = -2;
+    }
+}
+
+#ifdef __NR_faccessat2
+static void before_faccessat2(hook_fargs4_t *args, void *udata)
+{
+    (void)udata;
+    if (!g_enabled || !is_uid_app()) return;
+    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 
