@@ -7,7 +7,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.8.2");
+KPM_VERSION("1.9.0");
 KPM_LICENSE("GPL v2");
 
 #ifdef __NR_newfstatat
@@ -90,6 +90,23 @@ static void my_strlcat(char *dst, const char *src, size_t size)
     my_strlcpy(dst + dlen, src, size - dlen);
 }
 
+static int path_prefix_match(const char *p, const char *prefix)
+{
+    size_t len = my_strlen(prefix);
+    if (len == 0) return 0;
+    if (my_strncmp(p, prefix, len) != 0) return 0;
+    return (p[len] == '\0' || p[len] == '/');
+}
+
+static int my_streq_dir(const char *p, const char *dir)
+{
+    size_t plen = my_strlen(p);
+    size_t dlen = my_strlen(dir);
+    if (plen > 0 && p[plen - 1] == '/') plen--;
+    if (plen != dlen) return 0;
+    return my_strncmp(p, dir, dlen) == 0;
+}
+
 static int is_system_path(const char *p)
 {
     if (p[0] != '/') return 0;
@@ -124,6 +141,8 @@ static int  g_enabled               = 1;
 static volatile int g_updating      = 0;
 static int  g_block_vendor_camera   = 0;
 static long g_uptime_offset_sec     = 0;
+static volatile int g_dents_in_use  = 0;
+static char g_dents_buf[8192];
 
 static char g_brand[64]        = "Xiaomi";
 static char g_model[64]        = "Redmi Note 7";
@@ -324,7 +343,7 @@ static int read_user_path(const char __user *filename, char *kbuf, size_t size)
 }
 
 // ==========================================
-// MATCHERS
+// MATCHERS & SUSFS-LIKE HIDING
 // ==========================================
 static int is_hidden_rom_str(const char *p)
 {
@@ -339,11 +358,73 @@ static int is_hidden_rom_str(const char *p)
     return 0;
 }
 
+static int is_susfs_hidden_str(const char *p)
+{
+    if (path_prefix_match(p, "/data/adb")) return 1;
+    if (path_prefix_match(p, "/sbin/.magisk")) return 1;
+    if (path_prefix_match(p, "/debug_ramdisk")) return 1;
+    if (path_prefix_match(p, "/dev/magisk")) return 1;
+    if (path_prefix_match(p, "/dev/.magisk")) return 1;
+
+    if (my_streq(p, "/system/bin/su") || my_streq(p, "/system/xbin/su") ||
+        my_streq(p, "/vendor/bin/su") || my_streq(p, "/sbin/su"))
+        return 1;
+    if (my_streq(p, "/system/bin/ksu") || my_streq(p, "/system/xbin/ksu"))
+        return 1;
+    if (my_streq(p, "/system/bin/magisk") || my_streq(p, "/system/xbin/magisk"))
+        return 1;
+    if (my_streq(p, "/system/bin/apd") || my_streq(p, "/system/xbin/apd"))
+        return 1;
+    return 0;
+}
+
+static int is_hidden_for_app(const char *p)
+{
+    return is_hidden_rom_str(p) || is_susfs_hidden_str(p);
+}
+
 __attribute__((used)) static int is_hidden_rom_user_path(const char __user *filename)
 {
     char kfilename[256];
     if (!read_user_path(filename, kfilename, sizeof(kfilename))) return 0;
-    return is_hidden_rom_str(kfilename);
+    return is_hidden_for_app(kfilename);
+}
+
+static int is_rom_dirent(const char *name)
+{
+    if (my_streq(name, "addon.d")) return 1;
+    if (my_strncmp(name, "nad-", 4) == 0) return 1;
+    if (my_streq(name, "wlfx0recovery")) return 1;
+    if (my_streq(name, "custom-livedisplay")) return 1;
+    if (my_streq(name, "CustomDoze")) return 1;
+    if (my_streq(name, "XiaomiParts")) return 1;
+    return 0;
+}
+
+static int should_hide_dirent(const char *name, int filter_type)
+{
+    if (is_rom_dirent(name)) return 1;
+
+    if (filter_type == 1) {
+        if (my_streq(name, "adb") || my_streq(name, "magisk") ||
+            my_streq(name, "ksu") || my_streq(name, "apatch") ||
+            my_streq(name, "susfs") || my_streq(name, ".magisk"))
+            return 1;
+    } else if (filter_type == 2) {
+        if (my_streq(name, "magisk") || my_streq(name, "ksu") ||
+            my_streq(name, "apatch") || my_streq(name, "susfs") ||
+            my_streq(name, ".magisk") || my_streq(name, "ksud") ||
+            my_streq(name, "apd"))
+            return 1;
+    } else if (filter_type == 3) {
+        if (my_streq(name, "su") || my_streq(name, "magisk") ||
+            my_streq(name, "ksu") || my_streq(name, "ksud") ||
+            my_streq(name, "apd") || my_streq(name, "resetprop") ||
+            my_streq(name, "susfs") || my_streq(name, "magiskpolicy") ||
+            my_streq(name, "magiskinit"))
+            return 1;
+    }
+    return 0;
 }
 
 static int is_build_prop_path(const char *p)
@@ -389,6 +470,26 @@ static void mask_mounts(char __user *buf, long ret)
             compat_copy_to_user(buf + off + pos + 14, "/none/", 6);
             kbuf[pos+15] = 'n'; kbuf[pos+16] = 'o'; kbuf[pos+17] = 'n'; kbuf[pos+18] = 'e';
         }
+        pos = my_find(kbuf, "magisk");
+        if (pos >= 0) {
+            compat_copy_to_user(buf + off + pos, "nonexx", 6);
+            kbuf[pos]='n'; kbuf[pos+1]='o'; kbuf[pos+2]='n'; kbuf[pos+3]='e'; kbuf[pos+4]='x'; kbuf[pos+5]='x';
+        }
+        pos = my_find(kbuf, "ksu");
+        if (pos >= 0) {
+            compat_copy_to_user(buf + off + pos, "xyz", 3);
+            kbuf[pos]='x'; kbuf[pos+1]='y'; kbuf[pos+2]='z';
+        }
+        pos = my_find(kbuf, "apatch");
+        if (pos >= 0) {
+            compat_copy_to_user(buf + off + pos, "nonexx", 6);
+            kbuf[pos]='n'; kbuf[pos+1]='o'; kbuf[pos+2]='n'; kbuf[pos+3]='e'; kbuf[pos+4]='x'; kbuf[pos+5]='x';
+        }
+        pos = my_find(kbuf, "susfs");
+        if (pos >= 0) {
+            compat_copy_to_user(buf + off + pos, "nonex", 5);
+            kbuf[pos]='n'; kbuf[pos+1]='o'; kbuf[pos+2]='n'; kbuf[pos+3]='e'; kbuf[pos+4]='x';
+        }
         if (rem <= 511) break;
         off += 480;
     }
@@ -402,7 +503,7 @@ static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
     int *data0 = (int *)local_data0_ptr;
     *data0 = 0;
 
-    if (app && is_hidden_rom_str(kfilename)) {
+    if (app && is_hidden_for_app(kfilename)) {
         *data0 = -2; 
         return;
     }
@@ -424,6 +525,13 @@ static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
     else if (my_streq(kfilename, "/proc/cpuinfo"))                   *data0 = 6;
     else if (my_streq(kfilename, "/proc/uptime"))                    *data0 = 8;
     else if (is_build_prop_path(kfilename))                          *data0 = 1;
+    else if (app && my_streq_dir(kfilename, "/data"))                *data0 = 11;
+    else if (app && (my_streq_dir(kfilename, "/sdcard") ||
+                     my_streq_dir(kfilename, "/storage/emulated/0") ||
+                     my_streq_dir(kfilename, "/data/local/tmp")))    *data0 = 12;
+    else if (app && (my_streq_dir(kfilename, "/system/bin") ||
+                     my_streq_dir(kfilename, "/system/xbin") ||
+                     my_streq_dir(kfilename, "/vendor/bin")))       *data0 = 13;
 }
 
 __attribute__((used)) static void before_openat(hook_fargs4_t *args, void *udata __attribute__((unused)))
@@ -643,6 +751,98 @@ __attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata 
 }
 #endif
 
+// ==========================================
+// GETDENTS64 (HIDE DIRECTORY LISTING)
+// ==========================================
+#ifdef __NR_getdents64
+__attribute__((used)) static void before_getdents64(hook_fargs3_t *args, void *udata __attribute__((unused)))
+{
+    int fd;
+    void __user *orig_dirp;
+    size_t count;
+    struct track_ent *e;
+    int filter_type;
+
+    if (!g_enabled || g_updating || !is_uid_app()) return;
+    if (g_dents_in_use) return;
+
+    fd = (int)syscall_argn(args, 0);
+    orig_dirp = (void __user *)syscall_argn(args, 1);
+    count = (size_t)syscall_argn(args, 2);
+
+    if (!orig_dirp || count == 0) return;
+
+    e = track_find((int)current_uid(), fd);
+    if (e && e->kind >= 1 && e->kind <= 8) return;
+    if (e && e->kind >= 10) {
+        filter_type = e->kind - 10;
+    } else {
+        filter_type = 4;
+    }
+
+    if (count > sizeof(g_dents_buf)) {
+        count = sizeof(g_dents_buf);
+        args->args[2] = (long)count;
+    }
+
+    g_dents_in_use = 1;
+    args->local.data0 = (long)orig_dirp;
+    args->local.data1 = (long)filter_type;
+    args->args[1] = (long)g_dents_buf;
+}
+
+__attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *udata __attribute__((unused)))
+{
+    long ret;
+    void __user *orig_dirp;
+    int filter_type;
+    long out_off = 0;
+    long in_off = 0;
+    unsigned short reclen;
+    char *d_name;
+    int hide;
+    int k;
+
+    if ((long)syscall_argn(args, 1) != (long)g_dents_buf) return;
+    g_dents_in_use = 0;
+
+    ret = (long)args->ret;
+    orig_dirp = (void __user *)args->local.data0;
+    filter_type = (int)args->local.data1;
+
+    if (ret <= 0 || !orig_dirp) return;
+
+    while (in_off + 19 < ret) {
+        reclen = (unsigned short)((unsigned char)g_dents_buf[in_off + 16] |
+                  ((unsigned short)(unsigned char)g_dents_buf[in_off + 17] << 8));
+        if (reclen < 19 || in_off + (long)reclen > ret) break;
+
+        d_name = &g_dents_buf[in_off + 19];
+        hide = should_hide_dirent(d_name, filter_type);
+
+        if (!hide) {
+            if (out_off != in_off) {
+                for (k = 0; k < (int)reclen; k++) {
+                    g_dents_buf[out_off + k] = g_dents_buf[in_off + k];
+                }
+            }
+            out_off += (long)reclen;
+        }
+        in_off += (long)reclen;
+    }
+
+    if (out_off > 0) {
+        compat_copy_to_user(orig_dirp, g_dents_buf, (size_t)out_off);
+        args->ret = out_off;
+    } else {
+        args->ret = 0;
+    }
+}
+#endif
+
+// ==========================================
+// CLOCK_GETTIME (UPTIME SPOOF)
+// ==========================================
 #ifdef __NR_clock_gettime
 __attribute__((used)) static void before_clock_gettime(hook_fargs2_t *args, void *udata __attribute__((unused)))
 {
@@ -766,6 +966,17 @@ __attribute__((used)) static void before_fstatat(hook_fargs4_t *args, void *udat
 }
 #endif
 
+#ifdef __NR_readlinkat
+__attribute__((used)) static void before_readlinkat(hook_fargs4_t *args, void *udata __attribute__((unused)))
+{
+    if (!g_enabled || !is_uid_app()) return;
+    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
+        args->skip_origin = 1;
+        args->ret = -2;
+    }
+}
+#endif
+
 // ==========================================
 // CTL & LIFECYCLE
 // ==========================================
@@ -786,7 +997,7 @@ __attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user 
         my_strlcat(msg, "|", sizeof(msg));
         my_strlcat(msg, g_soc_machine, sizeof(msg));
         my_strlcat(msg, g_block_vendor_camera ? "|cam=on" : "|cam=off", sizeof(msg));
-        my_strlcat(msg, "|uptime=on", sizeof(msg));
+        my_strlcat(msg, "|uptime=on|pathhide=on", sizeof(msg));
         reply_user(out_msg, outlen, msg);
         return 0;
     }
@@ -824,6 +1035,9 @@ __attribute__((used)) static long spoof_init(const char *args, const char *event
 #ifdef KPM_NR_PREAD
     hook_syscalln(KPM_NR_PREAD, 4, before_pread, NULL, NULL);
 #endif
+#ifdef __NR_getdents64
+    hook_syscalln(__NR_getdents64, 3, before_getdents64, after_getdents64, NULL);
+#endif
     hook_syscalln(__NR_close, 1, before_close, NULL, NULL);
     hook_syscalln(__NR_uname, 1, NULL, after_uname, NULL);
     hook_syscalln(__NR_faccessat, 3, before_faccessat, NULL, NULL);
@@ -839,6 +1053,9 @@ __attribute__((used)) static long spoof_init(const char *args, const char *event
 #ifdef KPM_NR_FSTATAT
     hook_syscalln(KPM_NR_FSTATAT, 4, before_fstatat, NULL, NULL);
 #endif
+#ifdef __NR_readlinkat
+    hook_syscalln(__NR_readlinkat, 4, before_readlinkat, NULL, NULL);
+#endif
     return 0;
 }
 
@@ -851,6 +1068,9 @@ __attribute__((used)) static long spoof_exit(void *reserved __attribute__((unuse
     unhook_syscalln(__NR_read, before_read, after_read);
 #ifdef KPM_NR_PREAD
     unhook_syscalln(KPM_NR_PREAD, before_pread, NULL);
+#endif
+#ifdef __NR_getdents64
+    unhook_syscalln(__NR_getdents64, before_getdents64, after_getdents64);
 #endif
     unhook_syscalln(__NR_close, before_close, NULL);
     unhook_syscalln(__NR_uname, NULL, after_uname);
@@ -866,6 +1086,9 @@ __attribute__((used)) static long spoof_exit(void *reserved __attribute__((unuse
 #endif
 #ifdef KPM_NR_FSTATAT
     unhook_syscalln(KPM_NR_FSTATAT, before_fstatat, NULL);
+#endif
+#ifdef __NR_readlinkat
+    unhook_syscalln(__NR_readlinkat, before_readlinkat, NULL);
 #endif
     return 0;
 }
