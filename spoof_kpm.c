@@ -7,7 +7,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.9.0");
+KPM_VERSION("1.9.1");
 KPM_LICENSE("GPL v2");
 
 #ifdef __NR_newfstatat
@@ -90,6 +90,21 @@ static void my_strlcat(char *dst, const char *src, size_t size)
     my_strlcpy(dst + dlen, src, size - dlen);
 }
 
+// Baca binary dari userspace tanpa compat_copy_from_user (byte-per-byte)
+static long my_copy_from_user_bin(void *dst, const void __user *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const char __user *s = (const char __user *)src;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        char tmp;
+        long r = compat_strncpy_from_user(&tmp, s + i, 1);
+        if (r < 0) return r;
+        d[i] = (unsigned char)tmp;
+    }
+    return (long)n;
+}
+
 static int path_prefix_match(const char *p, const char *prefix)
 {
     size_t len = my_strlen(prefix);
@@ -141,8 +156,6 @@ static int  g_enabled               = 1;
 static volatile int g_updating      = 0;
 static int  g_block_vendor_camera   = 0;
 static long g_uptime_offset_sec     = 0;
-static volatile int g_dents_in_use  = 0;
-static char g_dents_buf[8192];
 
 static char g_brand[64]        = "Xiaomi";
 static char g_model[64]        = "Redmi Note 7";
@@ -752,78 +765,65 @@ __attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata 
 #endif
 
 // ==========================================
-// GETDENTS64 (HIDE DIRECTORY LISTING)
+// GETDENTS64 SAFE FILTER (AFTER HOOK ONLY)
 // ==========================================
 #ifdef __NR_getdents64
-__attribute__((used)) static void before_getdents64(hook_fargs3_t *args, void *udata __attribute__((unused)))
+__attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *udata __attribute__((unused)))
 {
     int fd;
-    void __user *orig_dirp;
-    size_t count;
-    struct track_ent *e;
+    long ret;
+    char __user *dirp;
     int filter_type;
+    struct track_ent *e;
+    long in_off = 0;
+    long out_off = 0;
+    unsigned char hdr[19];
+    char name[256];
 
     if (!g_enabled || g_updating || !is_uid_app()) return;
-    if (g_dents_in_use) return;
+
+    ret = (long)args->ret;
+    if (ret <= 0) return;
 
     fd = (int)syscall_argn(args, 0);
-    orig_dirp = (void __user *)syscall_argn(args, 1);
-    count = (size_t)syscall_argn(args, 2);
-
-    if (!orig_dirp || count == 0) return;
+    dirp = (char __user *)syscall_argn(args, 1);
+    if (!dirp) return;
 
     e = track_find((int)current_uid(), fd);
-    if (e && e->kind >= 1 && e->kind <= 8) return;
-    if (e && e->kind >= 10) {
+    if (e && e->kind >= 11) {
         filter_type = e->kind - 10;
     } else {
         filter_type = 4;
     }
 
-    if (count > sizeof(g_dents_buf)) {
-        count = sizeof(g_dents_buf);
-        args->args[2] = (long)count;
-    }
+    while (in_off + 19 <= ret) {
+        unsigned short reclen;
+        size_t namelen;
+        int hide;
 
-    g_dents_in_use = 1;
-    args->local.data0 = (long)orig_dirp;
-    args->local.data1 = (long)filter_type;
-    args->args[1] = (long)g_dents_buf;
-}
+        if (my_copy_from_user_bin(hdr, dirp + in_off, 19) != 19) break;
 
-__attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *udata __attribute__((unused)))
-{
-    long ret;
-    void __user *orig_dirp;
-    int filter_type;
-    long out_off = 0;
-    long in_off = 0;
-    unsigned short reclen;
-    char *d_name;
-    int hide;
-    int k;
-
-    if ((long)syscall_argn(args, 1) != (long)g_dents_buf) return;
-    g_dents_in_use = 0;
-
-    ret = (long)args->ret;
-    orig_dirp = (void __user *)args->local.data0;
-    filter_type = (int)args->local.data1;
-
-    if (ret <= 0 || !orig_dirp) return;
-
-    while (in_off + 19 < ret) {
-        reclen = (unsigned short)((unsigned char)g_dents_buf[in_off + 16] |
-                  ((unsigned short)(unsigned char)g_dents_buf[in_off + 17] << 8));
+        reclen = (unsigned short)(hdr[16] | ((unsigned short)hdr[17] << 8));
         if (reclen < 19 || in_off + (long)reclen > ret) break;
 
-        d_name = &g_dents_buf[in_off + 19];
-        hide = should_hide_dirent(d_name, filter_type);
+        namelen = reclen - 19;
+        if (namelen > 255) namelen = 255;
+        if (compat_strncpy_from_user(name, dirp + in_off + 19, namelen) < 0) break;
+        name[namelen] = '\0';
+
+        hide = should_hide_dirent(name, filter_type);
 
         if (!hide) {
             if (out_off != in_off) {
-                for (k = 0; k < (int)reclen; k++) {
-                    g_dents_buf[out_off + k] = g_dents_buf[in_off + k];
+                long rem = (long)reclen;
+                long done = 0;
+                char tmp[512];
+                while (rem > 0) {
+                    long chunk = rem > (long)sizeof(tmp) ? (long)sizeof(tmp) : rem;
+                    if (my_copy_from_user_bin(tmp, dirp + in_off + done, (size_t)chunk) != chunk) break;
+                    compat_copy_to_user(dirp + out_off + done, tmp, (size_t)chunk);
+                    done += chunk;
+                    rem -= chunk;
                 }
             }
             out_off += (long)reclen;
@@ -831,11 +831,8 @@ __attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *ud
         in_off += (long)reclen;
     }
 
-    if (out_off > 0) {
-        compat_copy_to_user(orig_dirp, g_dents_buf, (size_t)out_off);
+    if (in_off > 0 && out_off > 0) {
         args->ret = out_off;
-    } else {
-        args->ret = 0;
     }
 }
 #endif
@@ -1036,7 +1033,7 @@ __attribute__((used)) static long spoof_init(const char *args, const char *event
     hook_syscalln(KPM_NR_PREAD, 4, before_pread, NULL, NULL);
 #endif
 #ifdef __NR_getdents64
-    hook_syscalln(__NR_getdents64, 3, before_getdents64, after_getdents64, NULL);
+    hook_syscalln(__NR_getdents64, 3, NULL, after_getdents64, NULL);
 #endif
     hook_syscalln(__NR_close, 1, before_close, NULL, NULL);
     hook_syscalln(__NR_uname, 1, NULL, after_uname, NULL);
@@ -1070,7 +1067,7 @@ __attribute__((used)) static long spoof_exit(void *reserved __attribute__((unuse
     unhook_syscalln(KPM_NR_PREAD, before_pread, NULL);
 #endif
 #ifdef __NR_getdents64
-    unhook_syscalln(__NR_getdents64, before_getdents64, after_getdents64);
+    unhook_syscalln(__NR_getdents64, NULL, after_getdents64);
 #endif
     unhook_syscalln(__NR_close, before_close, NULL);
     unhook_syscalln(__NR_uname, NULL, after_uname);
