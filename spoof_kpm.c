@@ -7,8 +7,10 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.9.5");
+KPM_VERSION("1.9.6");
 KPM_LICENSE("GPL v2");
+KPM_AUTHOR("user");
+KPM_DESCRIPTION("System and hardware spoofer");
 
 /*
  * Default 1: mengikuti semantik standar copy_to_user() Linux (0 = sukses, >0 = sisa byte gagal).
@@ -103,6 +105,17 @@ static inline int a32_fetch_add(volatile int *p, int delta)
 // ==========================================
 // HELPER MANDIRI
 // ==========================================
+static void my_memcpy(void *dst, const void *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        d[i] = s[i];
+        asm volatile("" ::: "memory");
+    }
+}
+
 static size_t my_strlen(const char *s)
 {
     size_t n = 0;
@@ -338,12 +351,13 @@ static struct spoof_profile g_prof = {
 };
 
 static struct spoof_buffers g_bufs[BUF_SLOTS];
-static void * volatile g_active_buf = &g_bufs[0];
+static void * volatile g_active_buf = NULL;
 
 static struct spoof_buffers *acquire_active_buf(void)
 {
     for (;;) {
         struct spoof_buffers *b = (struct spoof_buffers *)aptr_load_acq(&g_active_buf);
+        if (!b) return NULL;
         a32_fetch_add(&b->readers, 1);
         if ((struct spoof_buffers *)aptr_load_acq(&g_active_buf) == b) {
             return b;
@@ -354,7 +368,7 @@ static struct spoof_buffers *acquire_active_buf(void)
 
 static void release_active_buf(struct spoof_buffers *b)
 {
-    a32_fetch_add(&b->readers, -1);
+    if (b) a32_fetch_add(&b->readers, -1);
 }
 
 // ==========================================
@@ -603,7 +617,7 @@ __attribute__((used)) static int parse_and_set_profile(const char *arg_str)
     int idx, ret;
 
     while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
-    tmp = g_prof;
+    my_memcpy(&tmp, &g_prof, sizeof(tmp));
     a32_store_rel(&g_profile_lock, 0);
 
     for (idx = 0; idx < 9; idx++) {
@@ -632,7 +646,7 @@ __attribute__((used)) static int parse_and_set_profile(const char *arg_str)
     while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
     ret = rebuild_spoof_buffers_locked(&tmp);
     if (ret == 0) {
-        g_prof = tmp;
+        my_memcpy(&g_prof, &tmp, sizeof(g_prof));
     }
     a32_store_rel(&g_profile_lock, 0);
     return ret;
@@ -929,7 +943,7 @@ __attribute__((used)) static void before_read(hook_fargs3_t *args, void *udata _
     if (!buf || count == 0) return;
 
     b = acquire_active_buf();
-    if (!get_fake_src(b, kind, &src, &slen)) {
+    if (!b || !get_fake_src(b, kind, &src, &slen)) {
         release_active_buf(b);
         return;
     }
@@ -973,525 +987,3 @@ __attribute__((used)) static void after_read(hook_fargs3_t *args, void *udata __
     }
 
     if (kind == 8 && off == 0 && g_uptime_offset_sec > 0) {
-        char kbuf[64];
-        char newbuf[64];
-        long copied = compat_strncpy_from_user(kbuf, buf, ret > 63 ? 63 : ret);
-        if (copied > 0) {
-            long sec = 0;
-            int d1 = 0, d2 = 0;
-            int i = 0, n = 0, j = 0;
-            char num[32];
-            size_t count;
-
-            if (copied > 63) copied = 63;
-            kbuf[copied] = '\0';
-
-            while (kbuf[i] >= '0' && kbuf[i] <= '9') {
-                sec = sec * 10 + (kbuf[i] - '0');
-                i++;
-            }
-            if (kbuf[i] == '.') {
-                i++;
-                if (kbuf[i] >= '0' && kbuf[i] <= '9') { d1 = kbuf[i] - '0'; i++; }
-                if (kbuf[i] >= '0' && kbuf[i] <= '9') { d2 = kbuf[i] - '0'; i++; }
-                while (kbuf[i] >= '0' && kbuf[i] <= '9') i++;
-            }
-            sec += g_uptime_offset_sec;
-
-            if (sec == 0) num[n++] = '0';
-            while (sec > 0 && n < (int)sizeof(num)) {
-                num[n++] = (char)('0' + (sec % 10));
-                sec /= 10;
-            }
-            while (n > 0 && j < (int)sizeof(newbuf) - 1) {
-                newbuf[j++] = num[--n];
-            }
-            if (j < (int)sizeof(newbuf) - 3) {
-                newbuf[j++] = '.';
-                newbuf[j++] = (char)('0' + d1);
-                newbuf[j++] = (char)('0' + d2);
-            }
-            while (kbuf[i] && j < (int)sizeof(newbuf) - 1) {
-                newbuf[j++] = kbuf[i++];
-            }
-            newbuf[j] = '\0';
-
-            count = (size_t)syscall_argn(args, 2);
-            if (count > 0) {
-                size_t w = (size_t)j > count ? count : (size_t)j;
-                long written = safe_copy_to_user_bytes(buf, newbuf, w);
-                if (written > 0) {
-                    track_set_offset(TRACK_OWNER_ID(), fd, (size_t)ret);
-                    args->ret = written;
-                }
-            }
-        }
-    }
-}
-
-#ifdef KPM_NR_PREAD
-__attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata __attribute__((unused)))
-{
-    int fd = (int)syscall_argn(args, 0);
-    int kind;
-    struct spoof_buffers *b;
-    const char *src;
-    size_t slen, count, pos;
-    char __user *buf;
-    long copied;
-
-    if (fd < 0 || !READ_ONCE_INT(g_enabled)) return;
-    if (!track_get(TRACK_OWNER_ID(), fd, &kind, NULL)) return;
-    if (kind == 7 || kind == 8 || kind >= 11) return;
-
-    buf   = (char __user *)syscall_argn(args, 1);
-    count = (size_t)syscall_argn(args, 2);
-    pos   = (size_t)syscall_argn(args, 3);
-    if (!buf || count == 0) return;
-
-    b = acquire_active_buf();
-    if (!get_fake_src(b, kind, &src, &slen)) {
-        release_active_buf(b);
-        return;
-    }
-
-    if (pos >= slen) {
-        release_active_buf(b);
-        args->skip_origin = 1;
-        args->ret = 0;
-        return;
-    }
-    if (count > slen - pos) count = slen - pos;
-
-    copied = safe_copy_to_user_bytes(buf, src + pos, count);
-    release_active_buf(b);
-    if (copied <= 0) return;
-
-    args->skip_origin = 1;
-    args->ret = copied;
-}
-#endif
-
-#ifdef __NR_lseek
-__attribute__((used)) static void after_lseek(hook_fargs3_t *args, void *udata __attribute__((unused)))
-{
-    int fd = (int)syscall_argn(args, 0);
-    long new_off = (long)args->ret;
-    int kind;
-    if (fd >= 0 && new_off >= 0 && READ_ONCE_INT(g_enabled)) {
-        if (track_get(TRACK_OWNER_ID(), fd, &kind, NULL)) {
-            track_set_offset(TRACK_OWNER_ID(), fd, (size_t)new_off);
-        }
-    }
-}
-#endif
-
-#ifdef __NR_dup
-__attribute__((used)) static void after_dup(hook_fargs1_t *args, void *udata __attribute__((unused)))
-{
-    int oldfd = (int)syscall_argn(args, 0);
-    int newfd = (int)args->ret;
-    if (oldfd >= 0 && newfd >= 0) {
-        track_dup(TRACK_OWNER_ID(), oldfd, newfd);
-    }
-}
-#endif
-
-#ifdef __NR_dup3
-__attribute__((used)) static void after_dup3(hook_fargs3_t *args, void *udata __attribute__((unused)))
-{
-    int oldfd = (int)syscall_argn(args, 0);
-    int newfd = (int)args->ret;
-    if (oldfd >= 0 && newfd >= 0) {
-        track_dup(TRACK_OWNER_ID(), oldfd, newfd);
-    }
-}
-#endif
-
-// ==========================================
-// GETDENTS64 SAFE FILTER (AFTER HOOK ONLY)
-// ==========================================
-#ifdef __NR_getdents64
-__attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *udata __attribute__((unused)))
-{
-    int fd;
-    long ret;
-    char __user *dirp;
-    int filter_type;
-    int kind;
-    long in_off = 0;
-    long out_off = 0;
-    unsigned char hdr[19];
-    char name[256];
-
-    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
-
-    ret = (long)args->ret;
-    if (ret <= 0) return;
-
-    fd = (int)syscall_argn(args, 0);
-    dirp = (char __user *)syscall_argn(args, 1);
-    if (!dirp) return;
-
-    if (track_get(TRACK_OWNER_ID(), fd, &kind, NULL) && kind >= 11) {
-        filter_type = kind - 10; /* 1=/data, 2=/sdcard.., 3=bin, 4=/vendor/etc */
-    } else {
-        filter_type = 0; /* hanya is_rom_dirent */
-    }
-
-    while (in_off + 19 <= ret) {
-        unsigned short reclen;
-        size_t namelen;
-        int hide;
-        long r;
-
-        if (my_copy_from_user_bin(hdr, dirp + in_off, 19) != 19) break;
-
-        reclen = (unsigned short)(hdr[16] | ((unsigned short)hdr[17] << 8));
-        if (reclen < 19 || in_off + (long)reclen > ret) break;
-
-        namelen = reclen - 19;
-        if (namelen > 255) namelen = 255;
-
-        name[0] = '\0';
-        r = compat_strncpy_from_user(name, dirp + in_off + 19, namelen);
-        if (r < 0) break;
-        if ((size_t)r < sizeof(name)) name[r] = '\0';
-        else name[sizeof(name) - 1] = '\0';
-
-        hide = should_hide_dirent(name, filter_type);
-
-        if (!hide) {
-            if (out_off != in_off) {
-                long rem = (long)reclen;
-                long done = 0;
-                char tmp[512];
-                while (rem > 0) {
-                    long chunk = rem > (long)sizeof(tmp) ? (long)sizeof(tmp) : rem;
-                    if (my_copy_from_user_bin(tmp, dirp + in_off + done, (size_t)chunk) != chunk) break;
-                    compat_copy_to_user(dirp + out_off + done, tmp, (size_t)chunk);
-                    done += chunk;
-                    rem -= chunk;
-                }
-            }
-            out_off += (long)reclen;
-        }
-        in_off += (long)reclen;
-    }
-
-    /*
-     * Batasan hook after_getdents64: jika seluruh entri di batch ini disembunyikan (out_off == 0),
-     * args->ret = 0 akan dianggap EOF oleh userspace karena hook tidak me-reissue getdents64.
-     */
-    if (in_off > 0) {
-        args->ret = out_off;
-    }
-}
-#endif
-
-// ==========================================
-// CLOCK_GETTIME (UPTIME SPOOF)
-// ==========================================
-#ifdef __NR_clock_gettime
-__attribute__((used)) static void before_clock_gettime(hook_fargs2_t *args, void *udata __attribute__((unused)))
-{
-    args->local.data0 = 0;
-    if (!READ_ONCE_INT(g_enabled) || g_uptime_offset_sec == 0 || !is_uid_app()) return;
-    {
-        int clockid = (int)syscall_argn(args, 0);
-        if (clockid == 1 || clockid == 4 || clockid == 6 || clockid == 7) {
-            args->local.data0 = (long)syscall_argn(args, 1);
-        }
-    }
-}
-
-__attribute__((used)) static void after_clock_gettime(hook_fargs2_t *args, void *udata __attribute__((unused)))
-{
-#if __SIZEOF_LONG__ == 8
-    void __user *user_tp = (void __user *)args->local.data0;
-    long ktp[2];
-
-    if (!user_tp || (long)args->ret != 0) return;
-    if (my_copy_from_user_bin(ktp, user_tp, sizeof(ktp)) != (long)sizeof(ktp)) return;
-    ktp[0] += g_uptime_offset_sec;
-    compat_copy_to_user(user_tp, ktp, sizeof(ktp));
-#else
-    (void)args;
-#endif
-}
-#endif
-
-#ifdef __NR_clock_gettime64
-__attribute__((used)) static void before_clock_gettime64(hook_fargs2_t *args, void *udata __attribute__((unused)))
-{
-    args->local.data0 = 0;
-    if (!READ_ONCE_INT(g_enabled) || g_uptime_offset_sec == 0 || !is_uid_app()) return;
-    {
-        int clockid = (int)syscall_argn(args, 0);
-        if (clockid == 1 || clockid == 4 || clockid == 6 || clockid == 7) {
-            args->local.data0 = (long)syscall_argn(args, 1);
-        }
-    }
-}
-
-__attribute__((used)) static void after_clock_gettime64(hook_fargs2_t *args, void *udata __attribute__((unused)))
-{
-    void __user *user_tp = (void __user *)args->local.data0;
-    long long ktp[2];
-
-    if (!user_tp || (long)args->ret != 0) return;
-    if (my_copy_from_user_bin(ktp, user_tp, sizeof(ktp)) != (long)sizeof(ktp)) return;
-    ktp[0] += g_uptime_offset_sec;
-    compat_copy_to_user(user_tp, ktp, sizeof(ktp));
-}
-#endif
-
-__attribute__((used)) static void before_close(hook_fargs1_t *args, void *udata __attribute__((unused)))
-{
-    int fd = (int)syscall_argn(args, 0);
-    if (fd >= 0) {
-        track_remove(TRACK_OWNER_ID(), fd);
-    }
-}
-
-__attribute__((used)) static void after_uname(hook_fargs1_t *args, void *udata __attribute__((unused)))
-{
-    long ret;
-    struct my_utsname __user *name;
-    struct spoof_buffers *b;
-    char buf[65];
-    size_t i, len;
-
-    if (!READ_ONCE_INT(g_enabled)) return;
-    ret = (long)args->ret;
-    name = (struct my_utsname __user *)syscall_argn(args, 0);
-    if (ret != 0 || !name) return;
-
-    b = acquire_active_buf();
-
-    if (b->krelease[0]) {
-        len = my_strlen(b->krelease);
-        if (len > 64) len = 64;
-        for (i = 0; i < 65; i++) buf[i] = 0;
-        for (i = 0; i < len; i++) buf[i] = b->krelease[i];
-        compat_copy_to_user(name->release, buf, sizeof(buf));
-    }
-    release_active_buf(b);
-
-    {
-        const char *v = "#1 SMP PREEMPT";
-        len = my_strlen(v);
-        for (i = 0; i < 65; i++) buf[i] = 0;
-        for (i = 0; i < len && i < 64; i++) buf[i] = v[i];
-        compat_copy_to_user(name->version, buf, sizeof(buf));
-    }
-}
-
-__attribute__((used)) static void before_faccessat(hook_fargs3_t *args, void *udata __attribute__((unused)))
-{
-    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
-    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
-        args->skip_origin = 1;
-        args->ret = -2;
-    }
-}
-
-#ifdef __NR_faccessat2
-__attribute__((used)) static void before_faccessat2(hook_fargs4_t *args, void *udata __attribute__((unused)))
-{
-    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
-    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
-        args->skip_origin = 1;
-        args->ret = -2;
-    }
-}
-#endif
-
-#ifdef KPM_NR_FSTATAT
-__attribute__((used)) static void before_fstatat(hook_fargs4_t *args, void *udata __attribute__((unused)))
-{
-    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
-    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
-        args->skip_origin = 1;
-        args->ret = -2;
-    }
-}
-#endif
-
-#ifdef __NR_readlinkat
-__attribute__((used)) static void before_readlinkat(hook_fargs4_t *args, void *udata __attribute__((unused)))
-{
-    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
-    if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
-        args->skip_origin = 1;
-        args->ret = -2;
-    }
-}
-#endif
-
-// ==========================================
-// CTL & LIFECYCLE
-// ==========================================
-__attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user out_msg, int outlen)
-{
-    if (!ctl_args) { reply_user(out_msg, outlen, "ERR: empty args"); return -1; }
-
-    if (my_streq(ctl_args, "on"))  { WRITE_ONCE_INT(g_enabled, 1); reply_user(out_msg, outlen, "spoof: ON");  return 0; }
-    if (my_streq(ctl_args, "off")) { WRITE_ONCE_INT(g_enabled, 0); reply_user(out_msg, outlen, "spoof: OFF"); return 0; }
-
-    if (my_streq(ctl_args, "probe-copy")) {
-        char msg[64];
-        long r = (out_msg && outlen >= 4) ? compat_copy_to_user(out_msg, "TEST", 4) : -1;
-        long v = r < 0 ? -r : r;
-        char num[24];
-        int n = 0, j;
-
-        msg[0] = '\0';
-        my_strlcat(msg, "probe-copy ret=", sizeof(msg));
-        if (r < 0) my_strlcat(msg, "-", sizeof(msg));
-        if (v == 0) num[n++] = '0';
-        while (v > 0 && n < (int)sizeof(num)) {
-            num[n++] = (char)('0' + (v % 10));
-            v /= 10;
-        }
-        j = (int)my_strlen(msg);
-        while (n > 0 && j < (int)sizeof(msg) - 1) msg[j++] = num[--n];
-        msg[j] = '\0';
-
-        reply_user(out_msg, outlen, msg);
-        return 0;
-    }
-
-    if (my_streq(ctl_args, "status")) {
-        char msg[256];
-        msg[0] = '\0';
-        while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
-        my_strlcat(msg, READ_ONCE_INT(g_enabled) ? "ON|" : "OFF|", sizeof(msg));
-        my_strlcat(msg, g_prof.brand, sizeof(msg));
-        my_strlcat(msg, "|", sizeof(msg));
-        my_strlcat(msg, g_prof.model, sizeof(msg));
-        my_strlcat(msg, "|", sizeof(msg));
-        my_strlcat(msg, g_prof.soc_machine, sizeof(msg));
-        a32_store_rel(&g_profile_lock, 0);
-        my_strlcat(msg, READ_ONCE_INT(g_block_vendor_camera) ? "|cam=on" : "|cam=off", sizeof(msg));
-        my_strlcat(msg, "|uptime=on|pathhide=on", sizeof(msg));
-        reply_user(out_msg, outlen, msg);
-        return 0;
-    }
-
-    if (my_streq(ctl_args, "camera-block on"))  { WRITE_ONCE_INT(g_block_vendor_camera, 1); reply_user(out_msg, outlen, "OK"); return 0; }
-    if (my_streq(ctl_args, "camera-block off")) { WRITE_ONCE_INT(g_block_vendor_camera, 0); reply_user(out_msg, outlen, "OK"); return 0; }
-
-    if (my_strncmp(ctl_args, "set|", 4) == 0) {
-        int r = parse_and_set_profile(ctl_args + 4);
-        if (r == 0) {
-            WRITE_ONCE_INT(g_enabled, 1);
-            reply_user(out_msg, outlen, "OK");
-            return 0;
-        }
-        reply_user(out_msg, outlen, r == -2 ? "ERR: busy, retry" : "ERR: bad format");
-        return -1;
-    }
-
-    reply_user(out_msg, outlen, "ERR: unknown cmd");
-    return -1;
-}
-
-__attribute__((used)) static long spoof_init(const char *args, const char *event __attribute__((unused)), void *reserved __attribute__((unused)))
-{
-    generate_uptime_offset();
-    while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
-    rebuild_spoof_buffers_locked(&g_prof);
-    a32_store_rel(&g_profile_lock, 0);
-
-    if (args && my_strncmp(args, "set|", 4) == 0) {
-        parse_and_set_profile(args + 4);
-    }
-
-    hook_syscalln(__NR_openat, 4, before_openat, after_openat, NULL);
-#ifdef __NR_openat2
-    hook_syscalln(__NR_openat2, 4, before_openat2, after_openat2, NULL);
-#endif
-    hook_syscalln(__NR_read, 3, before_read, after_read, NULL);
-#ifdef KPM_NR_PREAD
-    hook_syscalln(KPM_NR_PREAD, 4, before_pread, NULL, NULL);
-#endif
-#ifdef __NR_lseek
-    hook_syscalln(__NR_lseek, 3, NULL, after_lseek, NULL);
-#endif
-#ifdef __NR_dup
-    hook_syscalln(__NR_dup, 1, NULL, after_dup, NULL);
-#endif
-#ifdef __NR_dup3
-    hook_syscalln(__NR_dup3, 3, NULL, after_dup3, NULL);
-#endif
-#ifdef __NR_getdents64
-    hook_syscalln(__NR_getdents64, 3, NULL, after_getdents64, NULL);
-#endif
-    hook_syscalln(__NR_close, 1, before_close, NULL, NULL);
-    hook_syscalln(__NR_uname, 1, NULL, after_uname, NULL);
-    hook_syscalln(__NR_faccessat, 3, before_faccessat, NULL, NULL);
-#ifdef __NR_clock_gettime
-    hook_syscalln(__NR_clock_gettime, 2, before_clock_gettime, after_clock_gettime, NULL);
-#endif
-#ifdef __NR_clock_gettime64
-    hook_syscalln(__NR_clock_gettime64, 2, before_clock_gettime64, after_clock_gettime64, NULL);
-#endif
-#ifdef __NR_faccessat2
-    hook_syscalln(__NR_faccessat2, 4, before_faccessat2, NULL, NULL);
-#endif
-#ifdef KPM_NR_FSTATAT
-    hook_syscalln(KPM_NR_FSTATAT, 4, before_fstatat, NULL, NULL);
-#endif
-#ifdef __NR_readlinkat
-    hook_syscalln(__NR_readlinkat, 4, before_readlinkat, NULL, NULL);
-#endif
-    return 0;
-}
-
-__attribute__((used)) static long spoof_exit(void *reserved __attribute__((unused)))
-{
-    unhook_syscalln(__NR_openat, before_openat, after_openat);
-#ifdef __NR_openat2
-    unhook_syscalln(__NR_openat2, before_openat2, after_openat2);
-#endif
-    unhook_syscalln(__NR_read, before_read, after_read);
-#ifdef KPM_NR_PREAD
-    unhook_syscalln(KPM_NR_PREAD, before_pread, NULL);
-#endif
-#ifdef __NR_lseek
-    unhook_syscalln(__NR_lseek, NULL, after_lseek);
-#endif
-#ifdef __NR_dup
-    unhook_syscalln(__NR_dup, NULL, after_dup);
-#endif
-#ifdef __NR_dup3
-    unhook_syscalln(__NR_dup3, NULL, after_dup3);
-#endif
-#ifdef __NR_getdents64
-    unhook_syscalln(__NR_getdents64, NULL, after_getdents64);
-#endif
-    unhook_syscalln(__NR_close, before_close, NULL);
-    unhook_syscalln(__NR_uname, NULL, after_uname);
-    unhook_syscalln(__NR_faccessat, before_faccessat, NULL);
-#ifdef __NR_clock_gettime
-    unhook_syscalln(__NR_clock_gettime, before_clock_gettime, after_clock_gettime);
-#endif
-#ifdef __NR_clock_gettime64
-    unhook_syscalln(__NR_clock_gettime64, before_clock_gettime64, after_clock_gettime64);
-#endif
-#ifdef __NR_faccessat2
-    unhook_syscalln(__NR_faccessat2, before_faccessat2, NULL);
-#endif
-#ifdef KPM_NR_FSTATAT
-    unhook_syscalln(KPM_NR_FSTATAT, before_fstatat, NULL);
-#endif
-#ifdef __NR_readlinkat
-    unhook_syscalln(__NR_readlinkat, before_readlinkat, NULL);
-#endif
-    return 0;
-}
-
-KPM_INIT(spoof_init);
-KPM_CTL0(spoof_ctl0);
-KPM_EXIT(spoof_exit);
