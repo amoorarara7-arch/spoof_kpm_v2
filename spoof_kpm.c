@@ -13,12 +13,9 @@ KPM_AUTHOR("user");
 KPM_DESCRIPTION("System and hardware spoofer");
 
 /*
- * Default 1: mengikuti semantik standar copy_to_user() Linux (0 = sukses, >0 = sisa byte gagal).
- * Jalankan `probe-copy` via CTL0 untuk memverifikasi di perangkat Anda:
- * - probe-copy ret=0 -> biarkan 1
- * - probe-copy ret=4 -> ubah ke 0
+ * 0: compat_copy_to_user di <kputils.h> mengembalikan jumlah byte yang BERHASIL disalin (>0 = sukses).
  */
-#define KPM_COPY_RETURNS_UNCOPIED 1
+#define KPM_COPY_RETURNS_UNCOPIED 0
 
 /*
  * Jika SDK KPM Anda menyediakan current_tgid() / task_tgid_vnr(), ganti makro ini
