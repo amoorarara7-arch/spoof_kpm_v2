@@ -24,8 +24,8 @@ KPM_LICENSE("GPL v2");
  */
 #define TRACK_OWNER_ID() ((int)current_uid())
 
-#define READ_ONCE_INT(x)      __atomic_load_n(&(x), __ATOMIC_RELAXED)
-#define WRITE_ONCE_INT(x, v)  __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
+#define READ_ONCE_INT(x)      (*(const volatile int *)&(x))
+#define WRITE_ONCE_INT(x, v)  (*(volatile int *)&(x) = (v))
 
 #ifdef __NR_newfstatat
 #define KPM_NR_FSTATAT __NR_newfstatat
@@ -38,6 +38,67 @@ KPM_LICENSE("GPL v2");
 #elif defined(__NR_pread)
 #define KPM_NR_PREAD __NR_pread
 #endif
+
+// ==========================================
+// ATOMIC INLINE ARM64 (BEBAS SIMBOL LIBGCC)
+// ==========================================
+static inline int a32_load_acq(const volatile int *p)
+{
+    int v;
+    asm volatile("ldar %w0, [%1]" : "=r"(v) : "r"(p) : "memory");
+    return v;
+}
+
+static inline void a32_store_rel(volatile int *p, int v)
+{
+    asm volatile("stlr %w1, [%0]" : : "r"(p), "r"(v) : "memory");
+}
+
+static inline void *aptr_load_acq(void * const volatile *p)
+{
+    void *v;
+    asm volatile("ldar %0, [%1]" : "=r"(v) : "r"(p) : "memory");
+    return v;
+}
+
+static inline void aptr_store_rel(void * volatile *p, void *v)
+{
+    asm volatile("stlr %1, [%0]" : : "r"(p), "r"(v) : "memory");
+}
+
+static inline int a32_cas_acq(volatile int *p, int expected, int desired)
+{
+    int old, tmp;
+    asm volatile(
+        "1: ldaxr %w0, [%2]\n"
+        "   cmp   %w0, %w3\n"
+        "   b.ne  2f\n"
+        "   stxr  %w1, %w4, [%2]\n"
+        "   cbnz  %w1, 1b\n"
+        "   mov   %w1, #1\n"
+        "   b     3f\n"
+        "2: clrex\n"
+        "   mov   %w1, #0\n"
+        "3:\n"
+        : "=&r"(old), "=&r"(tmp)
+        : "r"(p), "r"(expected), "r"(desired)
+        : "cc", "memory");
+    return tmp;
+}
+
+static inline int a32_fetch_add(volatile int *p, int delta)
+{
+    int old, nval, tmp;
+    asm volatile(
+        "1: ldaxr %w0, [%3]\n"
+        "   add   %w1, %w0, %w4\n"
+        "   stlxr %w2, %w1, [%3]\n"
+        "   cbnz  %w2, 1b\n"
+        : "=&r"(old), "=&r"(nval), "=&r"(tmp)
+        : "r"(p), "r"(delta)
+        : "memory");
+    return old;
+}
 
 // ==========================================
 // HELPER MANDIRI
@@ -277,23 +338,23 @@ static struct spoof_profile g_prof = {
 };
 
 static struct spoof_buffers g_bufs[BUF_SLOTS];
-static struct spoof_buffers *g_active_buf = &g_bufs[0];
+static void * volatile g_active_buf = &g_bufs[0];
 
 static struct spoof_buffers *acquire_active_buf(void)
 {
     for (;;) {
-        struct spoof_buffers *b = __atomic_load_n(&g_active_buf, __ATOMIC_ACQUIRE);
-        __atomic_fetch_add(&b->readers, 1, __ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&g_active_buf, __ATOMIC_ACQUIRE) == b) {
+        struct spoof_buffers *b = (struct spoof_buffers *)aptr_load_acq(&g_active_buf);
+        a32_fetch_add(&b->readers, 1);
+        if ((struct spoof_buffers *)aptr_load_acq(&g_active_buf) == b) {
             return b;
         }
-        __atomic_fetch_sub(&b->readers, 1, __ATOMIC_RELEASE);
+        a32_fetch_add(&b->readers, -1);
     }
 }
 
 static void release_active_buf(struct spoof_buffers *b)
 {
-    __atomic_fetch_sub(&b->readers, 1, __ATOMIC_RELEASE);
+    a32_fetch_add(&b->readers, -1);
 }
 
 // ==========================================
@@ -313,32 +374,20 @@ struct track_ent {
 };
 
 static struct track_ent g_track[TRACK_CAP];
-static volatile unsigned int g_track_evict = 0;
-
-static int slot_acquire_ready(int i)
-{
-    int expected = SLOT_READY;
-    return __atomic_compare_exchange_n(&g_track[i].state, &expected, SLOT_BUSY,
-                                       0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
-}
-
-static void slot_release(int i, int new_state)
-{
-    __atomic_store_n(&g_track[i].state, new_state, __ATOMIC_RELEASE);
-}
+static volatile int g_track_evict = 0;
 
 static int track_try_update_existing(int owner, int fd, int kind)
 {
     int i;
     for (i = 0; i < TRACK_CAP; i++) {
-        if (__atomic_load_n(&g_track[i].state, __ATOMIC_ACQUIRE) == SLOT_READY) {
-            if (slot_acquire_ready(i)) {
+        if (a32_load_acq(&g_track[i].state) == SLOT_READY) {
+            if (a32_cas_acq(&g_track[i].state, SLOT_READY, SLOT_BUSY)) {
                 int match = (g_track[i].owner == owner && g_track[i].fd == fd);
                 if (match) {
                     g_track[i].kind = kind;
                     g_track[i].offset = 0;
                 }
-                slot_release(i, SLOT_READY);
+                a32_store_rel(&g_track[i].state, SLOT_READY);
                 if (match) return 1;
             }
         }
@@ -353,35 +402,33 @@ static void track_add(int owner, int fd, int kind)
         if (track_try_update_existing(owner, fd, kind)) return;
 
         for (i = 0; i < TRACK_CAP; i++) {
-            int expected = SLOT_EMPTY;
-            if (__atomic_compare_exchange_n(&g_track[i].state, &expected, SLOT_BUSY,
-                                               0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            if (a32_cas_acq(&g_track[i].state, SLOT_EMPTY, SLOT_BUSY)) {
                 if (track_try_update_existing(owner, fd, kind)) {
-                    slot_release(i, SLOT_EMPTY);
+                    a32_store_rel(&g_track[i].state, SLOT_EMPTY);
                     return;
                 }
                 g_track[i].owner  = owner;
                 g_track[i].fd     = fd;
                 g_track[i].kind   = kind;
                 g_track[i].offset = 0;
-                slot_release(i, SLOT_READY);
+                a32_store_rel(&g_track[i].state, SLOT_READY);
                 return;
             }
         }
 
         // Evict satu slot jika penuh
         {
-            unsigned int idx = __atomic_fetch_add(&g_track_evict, 1U, __ATOMIC_RELAXED) % TRACK_CAP;
-            if (slot_acquire_ready((int)idx)) {
+            int idx = a32_fetch_add(&g_track_evict, 1) & (TRACK_CAP - 1);
+            if (a32_cas_acq(&g_track[idx].state, SLOT_READY, SLOT_BUSY)) {
                 if (track_try_update_existing(owner, fd, kind)) {
-                    slot_release((int)idx, SLOT_READY);
+                    a32_store_rel(&g_track[idx].state, SLOT_READY);
                     return;
                 }
                 g_track[idx].owner  = owner;
                 g_track[idx].fd     = fd;
                 g_track[idx].kind   = kind;
                 g_track[idx].offset = 0;
-                slot_release((int)idx, SLOT_READY);
+                a32_store_rel(&g_track[idx].state, SLOT_READY);
                 return;
             }
         }
@@ -392,14 +439,14 @@ static int track_get(int owner, int fd, int *kind_out, size_t *offset_out)
 {
     int i;
     for (i = 0; i < TRACK_CAP; i++) {
-        if (__atomic_load_n(&g_track[i].state, __ATOMIC_ACQUIRE) == SLOT_READY) {
-            if (slot_acquire_ready(i)) {
+        if (a32_load_acq(&g_track[i].state) == SLOT_READY) {
+            if (a32_cas_acq(&g_track[i].state, SLOT_READY, SLOT_BUSY)) {
                 int match = (g_track[i].owner == owner && g_track[i].fd == fd);
                 if (match) {
                     if (kind_out)   *kind_out   = g_track[i].kind;
                     if (offset_out) *offset_out = g_track[i].offset;
                 }
-                slot_release(i, SLOT_READY);
+                a32_store_rel(&g_track[i].state, SLOT_READY);
                 if (match) return 1;
             }
         }
@@ -411,11 +458,11 @@ static void track_set_offset(int owner, int fd, size_t new_off)
 {
     int i;
     for (i = 0; i < TRACK_CAP; i++) {
-        if (__atomic_load_n(&g_track[i].state, __ATOMIC_ACQUIRE) == SLOT_READY) {
-            if (slot_acquire_ready(i)) {
+        if (a32_load_acq(&g_track[i].state) == SLOT_READY) {
+            if (a32_cas_acq(&g_track[i].state, SLOT_READY, SLOT_BUSY)) {
                 int match = (g_track[i].owner == owner && g_track[i].fd == fd);
                 if (match) g_track[i].offset = new_off;
-                slot_release(i, SLOT_READY);
+                a32_store_rel(&g_track[i].state, SLOT_READY);
                 if (match) return;
             }
         }
@@ -435,13 +482,13 @@ static void track_remove(int owner, int fd)
 {
     int i;
     for (i = 0; i < TRACK_CAP; i++) {
-        if (__atomic_load_n(&g_track[i].state, __ATOMIC_ACQUIRE) == SLOT_READY) {
-            if (slot_acquire_ready(i)) {
+        if (a32_load_acq(&g_track[i].state) == SLOT_READY) {
+            if (a32_cas_acq(&g_track[i].state, SLOT_READY, SLOT_BUSY)) {
                 if (g_track[i].owner == owner && g_track[i].fd == fd) {
-                    slot_release(i, SLOT_EMPTY);
+                    a32_store_rel(&g_track[i].state, SLOT_EMPTY);
                     return;
                 }
-                slot_release(i, SLOT_READY);
+                a32_store_rel(&g_track[i].state, SLOT_READY);
             }
         }
     }
@@ -462,10 +509,9 @@ static void generate_uptime_offset(void)
 static struct spoof_buffers *pick_free_buf_slot(void)
 {
     int i;
-    struct spoof_buffers *cur = __atomic_load_n(&g_active_buf, __ATOMIC_ACQUIRE);
+    struct spoof_buffers *cur = (struct spoof_buffers *)aptr_load_acq(&g_active_buf);
     for (i = 0; i < BUF_SLOTS; i++) {
-        if (&g_bufs[i] != cur &&
-            __atomic_load_n(&g_bufs[i].readers, __ATOMIC_ACQUIRE) == 0) {
+        if (&g_bufs[i] != cur && a32_load_acq(&g_bufs[i].readers) == 0) {
             return &g_bufs[i];
         }
     }
@@ -537,7 +583,7 @@ static int rebuild_spoof_buffers_locked(const struct spoof_profile *p)
 
     my_strlcpy(b->krelease, p->krelease, sizeof(b->krelease));
 
-    __atomic_store_n(&g_active_buf, b, __ATOMIC_RELEASE);
+    aptr_store_rel(&g_active_buf, b);
     return 0;
 }
 
@@ -556,9 +602,9 @@ __attribute__((used)) static int parse_and_set_profile(const char *arg_str)
     const char *p = arg_str;
     int idx, ret;
 
-    while (__atomic_test_and_set(&g_profile_lock, __ATOMIC_ACQUIRE)) {}
+    while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
     tmp = g_prof;
-    __atomic_clear(&g_profile_lock, __ATOMIC_RELEASE);
+    a32_store_rel(&g_profile_lock, 0);
 
     for (idx = 0; idx < 9; idx++) {
         char *dst; size_t cap; size_t j = 0;
@@ -583,12 +629,12 @@ __attribute__((used)) static int parse_and_set_profile(const char *arg_str)
         else return -1;
     }
 
-    while (__atomic_test_and_set(&g_profile_lock, __ATOMIC_ACQUIRE)) {}
+    while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
     ret = rebuild_spoof_buffers_locked(&tmp);
     if (ret == 0) {
         g_prof = tmp;
     }
-    __atomic_clear(&g_profile_lock, __ATOMIC_RELEASE);
+    a32_store_rel(&g_profile_lock, 0);
     return ret;
 }
 
@@ -1319,14 +1365,14 @@ __attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user 
     if (my_streq(ctl_args, "status")) {
         char msg[256];
         msg[0] = '\0';
-        while (__atomic_test_and_set(&g_profile_lock, __ATOMIC_ACQUIRE)) {}
+        while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
         my_strlcat(msg, READ_ONCE_INT(g_enabled) ? "ON|" : "OFF|", sizeof(msg));
         my_strlcat(msg, g_prof.brand, sizeof(msg));
         my_strlcat(msg, "|", sizeof(msg));
         my_strlcat(msg, g_prof.model, sizeof(msg));
         my_strlcat(msg, "|", sizeof(msg));
         my_strlcat(msg, g_prof.soc_machine, sizeof(msg));
-        __atomic_clear(&g_profile_lock, __ATOMIC_RELEASE);
+        a32_store_rel(&g_profile_lock, 0);
         my_strlcat(msg, READ_ONCE_INT(g_block_vendor_camera) ? "|cam=on" : "|cam=off", sizeof(msg));
         my_strlcat(msg, "|uptime=on|pathhide=on", sizeof(msg));
         reply_user(out_msg, outlen, msg);
@@ -1354,9 +1400,9 @@ __attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user 
 __attribute__((used)) static long spoof_init(const char *args, const char *event __attribute__((unused)), void *reserved __attribute__((unused)))
 {
     generate_uptime_offset();
-    while (__atomic_test_and_set(&g_profile_lock, __ATOMIC_ACQUIRE)) {}
+    while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
     rebuild_spoof_buffers_locked(&g_prof);
-    __atomic_clear(&g_profile_lock, __ATOMIC_RELEASE);
+    a32_store_rel(&g_profile_lock, 0);
 
     if (args && my_strncmp(args, "set|", 4) == 0) {
         parse_and_set_profile(args + 4);
