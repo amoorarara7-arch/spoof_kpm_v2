@@ -7,8 +7,25 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.9.2");
+KPM_VERSION("1.9.5");
 KPM_LICENSE("GPL v2");
+
+/*
+ * Default 1: mengikuti semantik standar copy_to_user() Linux (0 = sukses, >0 = sisa byte gagal).
+ * Jalankan `probe-copy` via CTL0 untuk memverifikasi di perangkat Anda:
+ * - probe-copy ret=0 -> biarkan 1
+ * - probe-copy ret=4 -> ubah ke 0
+ */
+#define KPM_COPY_RETURNS_UNCOPIED 1
+
+/*
+ * Jika SDK KPM Anda menyediakan current_tgid() / task_tgid_vnr(), ganti makro ini
+ * agar tracking FD terisolasi per-proses (tgid), bukan per-UID.
+ */
+#define TRACK_OWNER_ID() ((int)current_uid())
+
+#define READ_ONCE_INT(x)      __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define WRITE_ONCE_INT(x, v)  __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
 
 #ifdef __NR_newfstatat
 #define KPM_NR_FSTATAT __NR_newfstatat
@@ -90,7 +107,19 @@ static void my_strlcat(char *dst, const char *src, size_t size)
     my_strlcpy(dst + dlen, src, size - dlen);
 }
 
-// Baca binary dari userspace tanpa compat_copy_from_user (byte-per-byte)
+static long safe_copy_to_user_bytes(void __user *dst, const void *src, size_t count)
+{
+    long r = compat_copy_to_user(dst, src, count);
+#if KPM_COPY_RETURNS_UNCOPIED
+    if (r < 0) return -1;
+    if ((size_t)r >= count) return 0;
+    return (long)(count - (size_t)r);
+#else
+    return r;
+#endif
+}
+
+// Fallback baca binary dari userspace jika compat_copy_from_user tidak tersedia di <kputils.h>
 static long my_copy_from_user_bin(void *dst, const void __user *src, size_t n)
 {
     unsigned char *d = (unsigned char *)dst;
@@ -103,6 +132,53 @@ static long my_copy_from_user_bin(void *dst, const void __user *src, size_t n)
         d[i] = (r == 0) ? 0 : (unsigned char)tmp;
     }
     return (long)n;
+}
+
+// Normalisasi path: lipat "//", "/./", dan selesaikan "/../"
+static void normalize_path(char *p)
+{
+    size_t r = 0, w = 0;
+    int abs_path;
+    if (!p || !p[0]) return;
+
+    abs_path = (p[0] == '/');
+    if (abs_path) {
+        p[w++] = '/';
+        r++;
+    }
+    while (p[r]) {
+        while (p[r] == '/') r++;
+        if (!p[r]) break;
+        if (p[r] == '.' && (p[r + 1] == '/' || p[r + 1] == '\0')) {
+            r++;
+            continue;
+        }
+        if (p[r] == '.' && p[r + 1] == '.' && (p[r + 2] == '/' || p[r + 2] == '\0')) {
+            r += 2;
+            if (abs_path) {
+                if (w > 1) {
+                    w--;
+                    while (w > 1 && p[w - 1] != '/') w--;
+                }
+            } else {
+                if (w > 0 && !(w >= 2 && p[w - 1] == '.' && p[w - 2] == '.' && (w == 2 || p[w - 3] == '/'))) {
+                    if (w > 0 && p[w - 1] == '/') w--;
+                    while (w > 0 && p[w - 1] != '/') w--;
+                } else {
+                    if (w > 0 && p[w - 1] != '/') p[w++] = '/';
+                    p[w++] = '.'; p[w++] = '.'; p[w++] = '/';
+                }
+            }
+            continue;
+        }
+        if (w > 0 && p[w - 1] != '/') p[w++] = '/';
+        while (p[r] && p[r] != '/') {
+            p[w++] = p[r++];
+        }
+    }
+    if (w > 1 && p[w - 1] == '/') w--;
+    if (w == 0 && abs_path) p[w++] = '/';
+    p[w] = '\0';
 }
 
 static int path_prefix_match(const char *p, const char *prefix)
@@ -141,7 +217,7 @@ static int is_uid_app(void)
 }
 
 // ==========================================
-// PROFIL DINAMIS
+// PROFIL DINAMIS & 4-SLOT REFCOUNTED BUFFER
 // ==========================================
 struct my_utsname {
     char sysname[65];
@@ -152,89 +228,223 @@ struct my_utsname {
     char domainname[65];
 };
 
-static int  g_enabled               = 1;
-static volatile int g_updating      = 0;
-static int  g_block_vendor_camera   = 1;
-static long g_uptime_offset_sec     = 0;
+struct spoof_profile {
+    char brand[64];
+    char model[64];
+    char device[64];
+    char android_ver[16];
+    char fingerprint[256];
+    char krelease[65];
+    char soc_serial[32];
+    char soc_machine[32];
+    char soc_id[16];
+};
 
-static char g_brand[64]        = "Xiaomi";
-static char g_model[64]        = "Redmi Note 7";
-static char g_device[64]       = "lavender";
-static char g_android_ver[16]  = "10";
-static char g_fingerprint[256] = "xiaomi/lavender/lavender:10/QKQ1.190910.002/V12.5.1.0.QFGMIXM:user/release-keys";
-static char g_krelease[65]     = "4.4.205-perf-g7a8b9c0";
-static char g_soc_serial[32]   = "29481057";
-static char g_soc_machine[32]  = "SDM660";
-static char g_soc_id[16]       = "317";
+#define BUF_SLOTS 4
 
-static char   fake_build_prop[1024];
-static size_t g_build_prop_len;
-static char   fake_proc_version[256];
-static size_t g_proc_version_len;
-static char   fake_soc_serial[36];
-static size_t g_soc_serial_len;
-static char   fake_soc_machine[36];
-static size_t g_soc_machine_len;
-static char   fake_soc_id[20];
-static size_t g_soc_id_len;
-static char   fake_cpuinfo[2560];
-static size_t g_cpuinfo_len;
+struct spoof_buffers {
+    volatile int readers;
+    char   build_prop[1024];
+    size_t build_prop_len;
+    char   proc_version[256];
+    size_t proc_version_len;
+    char   soc_serial[36];
+    size_t soc_serial_len;
+    char   soc_machine[36];
+    size_t soc_machine_len;
+    char   soc_id[20];
+    size_t soc_id_len;
+    char   cpuinfo[2560];
+    size_t cpuinfo_len;
+    char   krelease[65];
+};
+
+static int  g_enabled             = 1;
+static int  g_block_vendor_camera = 1;
+static long g_uptime_offset_sec   = 0;
+
+static volatile int g_profile_lock = 0;
+static struct spoof_profile g_prof = {
+    .brand       = "Xiaomi",
+    .model       = "Redmi Note 7",
+    .device      = "lavender",
+    .android_ver = "10",
+    .fingerprint = "xiaomi/lavender/lavender:10/QKQ1.190910.002/V12.5.1.0.QFGMIXM:user/release-keys",
+    .krelease    = "4.4.205-perf-g7a8b9c0",
+    .soc_serial  = "29481057",
+    .soc_machine = "SDM660",
+    .soc_id      = "317"
+};
+
+static struct spoof_buffers g_bufs[BUF_SLOTS];
+static struct spoof_buffers *g_active_buf = &g_bufs[0];
+
+static struct spoof_buffers *acquire_active_buf(void)
+{
+    for (;;) {
+        struct spoof_buffers *b = __atomic_load_n(&g_active_buf, __ATOMIC_ACQUIRE);
+        __atomic_fetch_add(&b->readers, 1, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_active_buf, __ATOMIC_ACQUIRE) == b) {
+            return b;
+        }
+        __atomic_fetch_sub(&b->readers, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static void release_active_buf(struct spoof_buffers *b)
+{
+    __atomic_fetch_sub(&b->readers, 1, __ATOMIC_RELEASE);
+}
 
 // ==========================================
-// TRACKING TABLE
+// TRACKING TABLE (PER-SLOT ATOMIC STATE)
 // ==========================================
 #define TRACK_CAP 512
+#define SLOT_EMPTY 0
+#define SLOT_BUSY  1
+#define SLOT_READY 2
 
 struct track_ent {
-    int    in_use;
-    int    uid;
+    volatile int state;
+    int    owner;
     int    fd;
     int    kind;
     size_t offset;
 };
 
 static struct track_ent g_track[TRACK_CAP];
-static int g_track_evict = 0;
+static volatile unsigned int g_track_evict = 0;
 
-static void track_add(int uid, int fd, int kind)
+static int slot_acquire_ready(int i)
 {
-    int i, empty = -1;
-    for (i = 0; i < TRACK_CAP; i++) {
-        if (g_track[i].in_use) {
-            if (g_track[i].uid == uid && g_track[i].fd == fd) {
-                g_track[i].kind = kind;
-                g_track[i].offset = 0;
-                return;
-            }
-        } else if (empty < 0) {
-            empty = i;
-        }
-    }
-    if (empty < 0) {
-        empty = g_track_evict;
-        g_track_evict = (g_track_evict + 1) % TRACK_CAP;
-    }
-    g_track[empty].in_use = 1;
-    g_track[empty].uid    = uid;
-    g_track[empty].fd     = fd;
-    g_track[empty].kind   = kind;
-    g_track[empty].offset = 0;
+    int expected = SLOT_READY;
+    return __atomic_compare_exchange_n(&g_track[i].state, &expected, SLOT_BUSY,
+                                       0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 
-static struct track_ent *track_find(int uid, int fd)
+static void slot_release(int i, int new_state)
+{
+    __atomic_store_n(&g_track[i].state, new_state, __ATOMIC_RELEASE);
+}
+
+static int track_try_update_existing(int owner, int fd, int kind)
 {
     int i;
     for (i = 0; i < TRACK_CAP; i++) {
-        if (g_track[i].in_use && g_track[i].uid == uid && g_track[i].fd == fd)
-            return &g_track[i];
+        if (__atomic_load_n(&g_track[i].state, __ATOMIC_ACQUIRE) == SLOT_READY) {
+            if (slot_acquire_ready(i)) {
+                int match = (g_track[i].owner == owner && g_track[i].fd == fd);
+                if (match) {
+                    g_track[i].kind = kind;
+                    g_track[i].offset = 0;
+                }
+                slot_release(i, SLOT_READY);
+                if (match) return 1;
+            }
+        }
     }
-    return NULL;
+    return 0;
 }
 
-static void track_remove(int uid, int fd)
+static void track_add(int owner, int fd, int kind)
 {
-    struct track_ent *e = track_find(uid, fd);
-    if (e) e->in_use = 0;
+    int i, retries;
+    for (retries = 0; retries < 3; retries++) {
+        if (track_try_update_existing(owner, fd, kind)) return;
+
+        for (i = 0; i < TRACK_CAP; i++) {
+            int expected = SLOT_EMPTY;
+            if (__atomic_compare_exchange_n(&g_track[i].state, &expected, SLOT_BUSY,
+                                               0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                if (track_try_update_existing(owner, fd, kind)) {
+                    slot_release(i, SLOT_EMPTY);
+                    return;
+                }
+                g_track[i].owner  = owner;
+                g_track[i].fd     = fd;
+                g_track[i].kind   = kind;
+                g_track[i].offset = 0;
+                slot_release(i, SLOT_READY);
+                return;
+            }
+        }
+
+        // Evict satu slot jika penuh
+        {
+            unsigned int idx = __atomic_fetch_add(&g_track_evict, 1U, __ATOMIC_RELAXED) % TRACK_CAP;
+            if (slot_acquire_ready((int)idx)) {
+                if (track_try_update_existing(owner, fd, kind)) {
+                    slot_release((int)idx, SLOT_READY);
+                    return;
+                }
+                g_track[idx].owner  = owner;
+                g_track[idx].fd     = fd;
+                g_track[idx].kind   = kind;
+                g_track[idx].offset = 0;
+                slot_release((int)idx, SLOT_READY);
+                return;
+            }
+        }
+    }
+}
+
+static int track_get(int owner, int fd, int *kind_out, size_t *offset_out)
+{
+    int i;
+    for (i = 0; i < TRACK_CAP; i++) {
+        if (__atomic_load_n(&g_track[i].state, __ATOMIC_ACQUIRE) == SLOT_READY) {
+            if (slot_acquire_ready(i)) {
+                int match = (g_track[i].owner == owner && g_track[i].fd == fd);
+                if (match) {
+                    if (kind_out)   *kind_out   = g_track[i].kind;
+                    if (offset_out) *offset_out = g_track[i].offset;
+                }
+                slot_release(i, SLOT_READY);
+                if (match) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void track_set_offset(int owner, int fd, size_t new_off)
+{
+    int i;
+    for (i = 0; i < TRACK_CAP; i++) {
+        if (__atomic_load_n(&g_track[i].state, __ATOMIC_ACQUIRE) == SLOT_READY) {
+            if (slot_acquire_ready(i)) {
+                int match = (g_track[i].owner == owner && g_track[i].fd == fd);
+                if (match) g_track[i].offset = new_off;
+                slot_release(i, SLOT_READY);
+                if (match) return;
+            }
+        }
+    }
+}
+
+static void track_dup(int owner, int oldfd, int newfd)
+{
+    int kind = 0;
+    if (oldfd == newfd) return;
+    if (track_get(owner, oldfd, &kind, NULL) && kind > 0) {
+        track_add(owner, newfd, kind);
+    }
+}
+
+static void track_remove(int owner, int fd)
+{
+    int i;
+    for (i = 0; i < TRACK_CAP; i++) {
+        if (__atomic_load_n(&g_track[i].state, __ATOMIC_ACQUIRE) == SLOT_READY) {
+            if (slot_acquire_ready(i)) {
+                if (g_track[i].owner == owner && g_track[i].fd == fd) {
+                    slot_release(i, SLOT_EMPTY);
+                    return;
+                }
+                slot_release(i, SLOT_READY);
+            }
+        }
+    }
 }
 
 // ==========================================
@@ -249,69 +459,86 @@ static void generate_uptime_offset(void)
     g_uptime_offset_sec = 604800L + (long)(seed % 604800UL);
 }
 
-static void rebuild_spoof_buffers(void)
+static struct spoof_buffers *pick_free_buf_slot(void)
 {
+    int i;
+    struct spoof_buffers *cur = __atomic_load_n(&g_active_buf, __ATOMIC_ACQUIRE);
+    for (i = 0; i < BUF_SLOTS; i++) {
+        if (&g_bufs[i] != cur &&
+            __atomic_load_n(&g_bufs[i].readers, __ATOMIC_ACQUIRE) == 0) {
+            return &g_bufs[i];
+        }
+    }
+    return NULL;
+}
+
+static int rebuild_spoof_buffers_locked(const struct spoof_profile *p)
+{
+    struct spoof_buffers *b = pick_free_buf_slot();
     int core;
-    g_updating = 1;
+    if (!b) return -2; /* no free slot */
 
-    fake_build_prop[0] = '\0';
-    my_strlcat(fake_build_prop, "ro.product.brand=", sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, g_brand, sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, "\nro.product.model=", sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, g_model, sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, "\nro.product.device=", sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, g_device, sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, "\nro.build.version.release=", sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, g_android_ver, sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, "\nro.build.fingerprint=", sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, g_fingerprint, sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, "\nro.build.flavor=", sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, g_device, sizeof(fake_build_prop));
-    my_strlcat(fake_build_prop, "-user\nro.build.tags=release-keys\nro.build.type=user\nro.build.user=android-build\n", sizeof(fake_build_prop));
-    g_build_prop_len = my_strlen(fake_build_prop);
+    b->build_prop[0] = '\0';
+    my_strlcat(b->build_prop, "ro.product.brand=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->brand, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.product.model=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->model, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.product.device=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->device, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.build.version.release=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->android_ver, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.build.fingerprint=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->fingerprint, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.build.flavor=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->device, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "-user\nro.build.tags=release-keys\nro.build.type=user\nro.build.user=android-build\n", sizeof(b->build_prop));
+    b->build_prop_len = my_strlen(b->build_prop);
 
-    fake_proc_version[0] = '\0';
-    my_strlcat(fake_proc_version, "Linux version ", sizeof(fake_proc_version));
-    my_strlcat(fake_proc_version, g_krelease, sizeof(fake_proc_version));
-    my_strlcat(fake_proc_version, " (builder@android) (clang version 10.0.7) #1 SMP PREEMPT\n", sizeof(fake_proc_version));
-    g_proc_version_len = my_strlen(fake_proc_version);
+    b->proc_version[0] = '\0';
+    my_strlcat(b->proc_version, "Linux version ", sizeof(b->proc_version));
+    my_strlcat(b->proc_version, p->krelease, sizeof(b->proc_version));
+    my_strlcat(b->proc_version, " (builder@android) (clang version 10.0.7) #1 SMP PREEMPT\n", sizeof(b->proc_version));
+    b->proc_version_len = my_strlen(b->proc_version);
 
-    fake_soc_serial[0] = '\0';
-    my_strlcat(fake_soc_serial, g_soc_serial, sizeof(fake_soc_serial));
-    my_strlcat(fake_soc_serial, "\n", sizeof(fake_soc_serial));
-    g_soc_serial_len = my_strlen(fake_soc_serial);
+    b->soc_serial[0] = '\0';
+    my_strlcat(b->soc_serial, p->soc_serial, sizeof(b->soc_serial));
+    my_strlcat(b->soc_serial, "\n", sizeof(b->soc_serial));
+    b->soc_serial_len = my_strlen(b->soc_serial);
 
-    fake_soc_machine[0] = '\0';
-    my_strlcat(fake_soc_machine, g_soc_machine, sizeof(fake_soc_machine));
-    my_strlcat(fake_soc_machine, "\n", sizeof(fake_soc_machine));
-    g_soc_machine_len = my_strlen(fake_soc_machine);
+    b->soc_machine[0] = '\0';
+    my_strlcat(b->soc_machine, p->soc_machine, sizeof(b->soc_machine));
+    my_strlcat(b->soc_machine, "\n", sizeof(b->soc_machine));
+    b->soc_machine_len = my_strlen(b->soc_machine);
 
-    fake_soc_id[0] = '\0';
-    my_strlcat(fake_soc_id, g_soc_id, sizeof(fake_soc_id));
-    my_strlcat(fake_soc_id, "\n", sizeof(fake_soc_id));
-    g_soc_id_len = my_strlen(fake_soc_id);
+    b->soc_id[0] = '\0';
+    my_strlcat(b->soc_id, p->soc_id, sizeof(b->soc_id));
+    my_strlcat(b->soc_id, "\n", sizeof(b->soc_id));
+    b->soc_id_len = my_strlen(b->soc_id);
 
-    fake_cpuinfo[0] = '\0';
+    b->cpuinfo[0] = '\0';
     for (core = 0; core < 8; core++) {
         char num[2];
         num[0] = (char)('0' + core);
         num[1] = '\0';
-        my_strlcat(fake_cpuinfo, "processor\t: ", sizeof(fake_cpuinfo));
-        my_strlcat(fake_cpuinfo, num, sizeof(fake_cpuinfo));
-        my_strlcat(fake_cpuinfo, "\nBogoMIPS\t: 38.40\n", sizeof(fake_cpuinfo));
-        my_strlcat(fake_cpuinfo, "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32\n", sizeof(fake_cpuinfo));
-        my_strlcat(fake_cpuinfo, "CPU implementer\t: 0x51\n", sizeof(fake_cpuinfo));
-        my_strlcat(fake_cpuinfo, "CPU architecture: 8\n", sizeof(fake_cpuinfo));
-        my_strlcat(fake_cpuinfo, "CPU variant\t: 0xa\n", sizeof(fake_cpuinfo));
-        my_strlcat(fake_cpuinfo, core < 4 ? "CPU part\t: 0x801\n" : "CPU part\t: 0x800\n", sizeof(fake_cpuinfo));
-        my_strlcat(fake_cpuinfo, "CPU revision\t: 2\n\n", sizeof(fake_cpuinfo));
+        my_strlcat(b->cpuinfo, "processor\t: ", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, num, sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "\nBogoMIPS\t: 38.40\n", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32\n", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "CPU implementer\t: 0x51\n", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "CPU architecture: 8\n", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "CPU variant\t: 0xa\n", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, core < 4 ? "CPU part\t: 0x801\n" : "CPU part\t: 0x800\n", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "CPU revision\t: 2\n\n", sizeof(b->cpuinfo));
     }
-    my_strlcat(fake_cpuinfo, "Hardware\t: Qualcomm Technologies, Inc ", sizeof(fake_cpuinfo));
-    my_strlcat(fake_cpuinfo, g_soc_machine, sizeof(fake_cpuinfo));
-    my_strlcat(fake_cpuinfo, "\n", sizeof(fake_cpuinfo));
-    g_cpuinfo_len = my_strlen(fake_cpuinfo);
+    my_strlcat(b->cpuinfo, "Hardware\t: Qualcomm Technologies, Inc ", sizeof(b->cpuinfo));
+    my_strlcat(b->cpuinfo, p->soc_machine, sizeof(b->cpuinfo));
+    my_strlcat(b->cpuinfo, "\n", sizeof(b->cpuinfo));
+    b->cpuinfo_len = my_strlen(b->cpuinfo);
 
-    g_updating = 0;
+    my_strlcpy(b->krelease, p->krelease, sizeof(b->krelease));
+
+    __atomic_store_n(&g_active_buf, b, __ATOMIC_RELEASE);
+    return 0;
 }
 
 __attribute__((used)) static void reply_user(char *__user out_msg, int outlen, const char *msg)
@@ -325,20 +552,26 @@ __attribute__((used)) static void reply_user(char *__user out_msg, int outlen, c
 
 __attribute__((used)) static int parse_and_set_profile(const char *arg_str)
 {
+    struct spoof_profile tmp;
     const char *p = arg_str;
-    int idx;
+    int idx, ret;
+
+    while (__atomic_test_and_set(&g_profile_lock, __ATOMIC_ACQUIRE)) {}
+    tmp = g_prof;
+    __atomic_clear(&g_profile_lock, __ATOMIC_RELEASE);
+
     for (idx = 0; idx < 9; idx++) {
         char *dst; size_t cap; size_t j = 0;
         switch (idx) {
-        case 0: dst = g_brand;       cap = sizeof(g_brand);       break;
-        case 1: dst = g_model;       cap = sizeof(g_model);       break;
-        case 2: dst = g_device;      cap = sizeof(g_device);      break;
-        case 3: dst = g_android_ver; cap = sizeof(g_android_ver); break;
-        case 4: dst = g_fingerprint; cap = sizeof(g_fingerprint); break;
-        case 5: dst = g_krelease;    cap = sizeof(g_krelease);    break;
-        case 6: dst = g_soc_serial;  cap = sizeof(g_soc_serial);  break;
-        case 7: dst = g_soc_machine; cap = sizeof(g_soc_machine); break;
-        default: dst = g_soc_id;     cap = sizeof(g_soc_id);      break;
+        case 0: dst = tmp.brand;       cap = sizeof(tmp.brand);       break;
+        case 1: dst = tmp.model;       cap = sizeof(tmp.model);       break;
+        case 2: dst = tmp.device;      cap = sizeof(tmp.device);      break;
+        case 3: dst = tmp.android_ver; cap = sizeof(tmp.android_ver); break;
+        case 4: dst = tmp.fingerprint; cap = sizeof(tmp.fingerprint); break;
+        case 5: dst = tmp.krelease;    cap = sizeof(tmp.krelease);    break;
+        case 6: dst = tmp.soc_serial;  cap = sizeof(tmp.soc_serial);  break;
+        case 7: dst = tmp.soc_machine; cap = sizeof(tmp.soc_machine); break;
+        default: dst = tmp.soc_id;     cap = sizeof(tmp.soc_id);      break;
         }
         while (*p && *p != '|') {
             if (j + 1 < cap) dst[j++] = *p;
@@ -349,14 +582,26 @@ __attribute__((used)) static int parse_and_set_profile(const char *arg_str)
         else if (idx >= 5) break;
         else return -1;
     }
-    rebuild_spoof_buffers();
-    return 0;
+
+    while (__atomic_test_and_set(&g_profile_lock, __ATOMIC_ACQUIRE)) {}
+    ret = rebuild_spoof_buffers_locked(&tmp);
+    if (ret == 0) {
+        g_prof = tmp;
+    }
+    __atomic_clear(&g_profile_lock, __ATOMIC_RELEASE);
+    return ret;
 }
 
 static int read_user_path(const char __user *filename, char *kbuf, size_t size)
 {
-    if (!filename) return 0;
-    return compat_strncpy_from_user(kbuf, filename, size) > 0;
+    long r;
+    if (!filename || size == 0) return 0;
+    kbuf[0] = '\0';
+    r = compat_strncpy_from_user(kbuf, filename, size);
+    if (r <= 0 || (size_t)r >= size) return 0;
+    kbuf[r] = '\0';
+    normalize_path(kbuf);
+    return 1;
 }
 
 // ==========================================
@@ -397,12 +642,16 @@ static int is_susfs_hidden_str(const char *p)
 
 static int is_hidden_for_app(const char *p)
 {
+    if (READ_ONCE_INT(g_block_vendor_camera) &&
+        (my_streq(p, "/vendor/etc/camera") ||
+         my_strstr(p, "/vendor/etc/camera/")))
+        return 1;
     return is_hidden_rom_str(p) || is_susfs_hidden_str(p);
 }
 
 __attribute__((used)) static int is_hidden_rom_user_path(const char __user *filename)
 {
-    char kfilename[256];
+    char kfilename[512];
     if (!read_user_path(filename, kfilename, sizeof(kfilename))) return 0;
     return is_hidden_for_app(kfilename);
 }
@@ -440,6 +689,9 @@ static int should_hide_dirent(const char *name, int filter_type)
             my_streq(name, "susfs") || my_streq(name, "magiskpolicy") ||
             my_streq(name, "magiskinit"))
             return 1;
+    } else if (filter_type == 4) {
+        if (READ_ONCE_INT(g_block_vendor_camera) && my_streq(name, "camera"))
+            return 1;
     }
     return 0;
 }
@@ -448,6 +700,21 @@ static int is_build_prop_path(const char *p)
 {
     if (!my_strend(p, "/build.prop")) return 0;
     return is_system_path(p);
+}
+
+static void mask_all_equal_len(char __user *ubuf, long off, char *kbuf, const char *needle, const char *repl)
+{
+    size_t nlen = my_strlen(needle);
+    long start = 0;
+    long pos;
+    if (nlen == 0 || nlen != my_strlen(repl)) return;
+    while ((pos = my_find(kbuf + start, needle)) >= 0) {
+        long abs_pos = start + pos;
+        size_t i;
+        compat_copy_to_user(ubuf + off + abs_pos, repl, nlen);
+        for (i = 0; i < nlen; i++) kbuf[abs_pos + (long)i] = repl[i];
+        start = abs_pos + (long)nlen;
+    }
 }
 
 static void mask_mounts(char __user *buf, long ret)
@@ -460,54 +727,48 @@ static void mask_mounts(char __user *buf, long ret)
         long rem = ret - off;
         long chunk = rem > 511 ? 511 : rem;
         long copied = compat_strncpy_from_user(kbuf, buf + off, chunk);
-        long pos;
+        long pos, start;
         if (copied <= 0) break;
         if (copied > chunk) copied = chunk;
         kbuf[copied] = '\0';
 
-        pos = my_find(kbuf, "adb /dev/usb-ffs/adb");
-        if (pos >= 0) {
-            compat_copy_to_user(buf + off + pos, "ffs", 3);
-            compat_copy_to_user(buf + off + pos + 17, "ffs", 3);
-            kbuf[pos] = 'f'; kbuf[pos+1] = 'f'; kbuf[pos+2] = 's';
-            kbuf[pos+17] = 'f'; kbuf[pos+18] = 'f'; kbuf[pos+19] = 's';
+        start = 0;
+        while ((pos = my_find(kbuf + start, "adb /dev/usb-ffs/adb")) >= 0) {
+            long p = start + pos;
+            compat_copy_to_user(buf + off + p, "ffs", 3);
+            compat_copy_to_user(buf + off + p + 17, "ffs", 3);
+            kbuf[p] = 'f'; kbuf[p+1] = 'f'; kbuf[p+2] = 's';
+            kbuf[p+17] = 'f'; kbuf[p+18] = 'f'; kbuf[p+19] = 's';
+            start = p + 20;
         }
-        pos = my_find(kbuf, "/dev/usb-ffs/adb");
-        if (pos >= 0) {
-            compat_copy_to_user(buf + off + pos + 13, "ffs", 3);
-            kbuf[pos+13] = 'f'; kbuf[pos+14] = 'f'; kbuf[pos+15] = 's';
+        start = 0;
+        while ((pos = my_find(kbuf + start, "/dev/usb-ffs/adb")) >= 0) {
+            long p = start + pos;
+            compat_copy_to_user(buf + off + p + 13, "ffs", 3);
+            kbuf[p+13] = 'f'; kbuf[p+14] = 'f'; kbuf[p+15] = 's';
+            start = p + 16;
         }
-        pos = my_find(kbuf, "functionfs adb");
-        if (pos >= 0) {
-            compat_copy_to_user(buf + off + pos + 11, "ffs", 3);
-            kbuf[pos+11] = 'f'; kbuf[pos+12] = 'f'; kbuf[pos+13] = 's';
+        start = 0;
+        while ((pos = my_find(kbuf + start, "functionfs adb")) >= 0) {
+            long p = start + pos;
+            compat_copy_to_user(buf + off + p + 11, "ffs", 3);
+            kbuf[p+11] = 'f'; kbuf[p+12] = 'f'; kbuf[p+13] = 's';
+            start = p + 14;
         }
-        pos = my_find(kbuf, "release_agent=/sbin/");
-        if (pos >= 0) {
-            compat_copy_to_user(buf + off + pos + 14, "/none/", 6);
-            kbuf[pos+15] = 'n'; kbuf[pos+16] = 'o'; kbuf[pos+17] = 'n'; kbuf[pos+18] = 'e';
+        start = 0;
+        while ((pos = my_find(kbuf + start, "release_agent=/sbin/")) >= 0) {
+            long p = start + pos;
+            compat_copy_to_user(buf + off + p + 14, "/none/", 6);
+            kbuf[p+15] = 'n'; kbuf[p+16] = 'o'; kbuf[p+17] = 'n'; kbuf[p+18] = 'e';
+            start = p + 20;
         }
-        pos = my_find(kbuf, "magisk");
-        if (pos >= 0) {
-            compat_copy_to_user(buf + off + pos, "nonexx", 6);
-            kbuf[pos]='n'; kbuf[pos+1]='o'; kbuf[pos+2]='n'; kbuf[pos+3]='e'; kbuf[pos+4]='x'; kbuf[pos+5]='x';
-        }
-        pos = my_find(kbuf, "ksu");
-        if (pos >= 0) {
-            compat_copy_to_user(buf + off + pos, "xyz", 3);
-            kbuf[pos]='x'; kbuf[pos+1]='y'; kbuf[pos+2]='z';
-        }
-        pos = my_find(kbuf, "apatch");
-        if (pos >= 0) {
-            compat_copy_to_user(buf + off + pos, "nonexx", 6);
-            kbuf[pos]='n'; kbuf[pos+1]='o'; kbuf[pos+2]='n'; kbuf[pos+3]='e'; kbuf[pos+4]='x'; kbuf[pos+5]='x';
-        }
-        pos = my_find(kbuf, "susfs");
-        if (pos >= 0) {
-            compat_copy_to_user(buf + off + pos, "nonex", 5);
-            kbuf[pos]='n'; kbuf[pos+1]='o'; kbuf[pos+2]='n'; kbuf[pos+3]='e'; kbuf[pos+4]='x';
-        }
-        if (rem <= 511) break;
+
+        mask_all_equal_len(buf, off, kbuf, "magisk", "nonexx");
+        mask_all_equal_len(buf, off, kbuf, "/ksu", "/xyz");
+        mask_all_equal_len(buf, off, kbuf, "apatch", "nonexx");
+        mask_all_equal_len(buf, off, kbuf, "susfs", "nonex");
+
+        if (copied < chunk || rem <= 511) break;
         off += 480;
     }
 }
@@ -515,51 +776,45 @@ static void mask_mounts(char __user *buf, long ret)
 // ==========================================
 // HOOKS
 // ==========================================
-static void classify_open(const char *kfilename, int app, void *local_data0_ptr)
+static void classify_open(const char *kfilename, int app, int *kind_out)
 {
-    int *data0 = (int *)local_data0_ptr;
-    *data0 = 0;
+    *kind_out = 0;
 
     if (app && is_hidden_for_app(kfilename)) {
-        *data0 = -2;
-        return;
-    }
-    if (app && g_block_vendor_camera &&
-        (my_streq(kfilename, "/vendor/etc/camera") ||
-         my_strstr(kfilename, "/vendor/etc/camera/"))) {
-        *data0 = -13;
+        *kind_out = -2;
         return;
     }
     if (app && ((my_strncmp(kfilename, "/proc/", 6) == 0 &&
         (my_strend(kfilename, "/mounts") || my_strend(kfilename, "/mountinfo"))) ||
         my_streq(kfilename, "mounts") || my_streq(kfilename, "mountinfo"))) {
-        *data0 = 7; return;
+        *kind_out = 7; return;
     }
-    if (my_streq(kfilename, "/proc/version"))                        *data0 = 2;
-    else if (my_streq(kfilename, "/sys/devices/soc0/serial_number")) *data0 = 3;
-    else if (my_streq(kfilename, "/sys/devices/soc0/machine"))       *data0 = 4;
-    else if (my_streq(kfilename, "/sys/devices/soc0/soc_id"))        *data0 = 5;
-    else if (my_streq(kfilename, "/proc/cpuinfo"))                   *data0 = 6;
-    else if (app && my_streq(kfilename, "/proc/uptime"))             *data0 = 8;
-    else if (is_build_prop_path(kfilename))                          *data0 = 1;
-    else if (app && my_streq_dir(kfilename, "/data"))                *data0 = 11;
+    if (my_streq(kfilename, "/proc/version"))                        *kind_out = 2;
+    else if (my_streq(kfilename, "/sys/devices/soc0/serial_number")) *kind_out = 3;
+    else if (my_streq(kfilename, "/sys/devices/soc0/machine"))       *kind_out = 4;
+    else if (my_streq(kfilename, "/sys/devices/soc0/soc_id"))        *kind_out = 5;
+    else if (my_streq(kfilename, "/proc/cpuinfo"))                   *kind_out = 6;
+    else if (app && my_streq(kfilename, "/proc/uptime"))             *kind_out = 8;
+    else if (is_build_prop_path(kfilename))                          *kind_out = 1;
+    else if (app && my_streq_dir(kfilename, "/data"))                *kind_out = 11;
     else if (app && (my_streq_dir(kfilename, "/sdcard") ||
                      my_streq_dir(kfilename, "/storage/emulated/0") ||
-                     my_streq_dir(kfilename, "/data/local/tmp")))    *data0 = 12;
+                     my_streq_dir(kfilename, "/data/local/tmp")))    *kind_out = 12;
     else if (app && (my_streq_dir(kfilename, "/system/bin") ||
                      my_streq_dir(kfilename, "/system/xbin") ||
-                     my_streq_dir(kfilename, "/vendor/bin")))       *data0 = 13;
+                     my_streq_dir(kfilename, "/vendor/bin")))       *kind_out = 13;
+    else if (app && READ_ONCE_INT(g_block_vendor_camera) &&
+             my_streq_dir(kfilename, "/vendor/etc"))                 *kind_out = 14;
 }
 
 __attribute__((used)) static void before_openat(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
     const char __user *filename;
-    char kfilename[256];
-    int app;
-    int kind;
+    char kfilename[512];
+    int app, kind;
 
     args->local.data0 = 0;
-    if (!g_enabled) return;
+    if (!READ_ONCE_INT(g_enabled)) return;
 
     filename = (const char __user *)syscall_argn(args, 1);
     if (!read_user_path(filename, kfilename, sizeof(kfilename))) return;
@@ -579,8 +834,8 @@ __attribute__((used)) static void after_openat(hook_fargs4_t *args, void *udata 
 {
     long fd = (long)args->ret;
     int kind = (int)args->local.data0;
-    if (fd >= 0 && fd < 1024 && kind > 0) {
-        track_add((int)current_uid(), (int)fd, kind);
+    if (fd >= 0 && kind > 0) {
+        track_add(TRACK_OWNER_ID(), (int)fd, kind);
     }
 }
 
@@ -596,15 +851,15 @@ __attribute__((used)) static void after_openat2(hook_fargs4_t *args, void *udata
 }
 #endif
 
-static int get_fake_src(int kind, const char **src, size_t *slen)
+static int get_fake_src(const struct spoof_buffers *b, int kind, const char **src, size_t *slen)
 {
     switch (kind) {
-    case 1: *src = fake_build_prop;    *slen = g_build_prop_len;   return 1;
-    case 2: *src = fake_proc_version;  *slen = g_proc_version_len; return 1;
-    case 3: *src = fake_soc_serial;    *slen = g_soc_serial_len;   return 1;
-    case 4: *src = fake_soc_machine;   *slen = g_soc_machine_len;  return 1;
-    case 5: *src = fake_soc_id;        *slen = g_soc_id_len;       return 1;
-    case 6: *src = fake_cpuinfo;       *slen = g_cpuinfo_len;      return 1;
+    case 1: *src = b->build_prop;   *slen = b->build_prop_len;   return 1;
+    case 2: *src = b->proc_version; *slen = b->proc_version_len; return 1;
+    case 3: *src = b->soc_serial;   *slen = b->soc_serial_len;   return 1;
+    case 4: *src = b->soc_machine;  *slen = b->soc_machine_len;  return 1;
+    case 5: *src = b->soc_id;       *slen = b->soc_id_len;       return 1;
+    case 6: *src = b->cpuinfo;      *slen = b->cpuinfo_len;      return 1;
     default: return 0;
     }
 }
@@ -612,26 +867,29 @@ static int get_fake_src(int kind, const char **src, size_t *slen)
 __attribute__((used)) static void before_read(hook_fargs3_t *args, void *udata __attribute__((unused)))
 {
     int fd = (int)syscall_argn(args, 0);
-    struct track_ent *e;
+    int kind;
+    size_t off, slen, count, rem;
+    struct spoof_buffers *b;
     const char *src;
-    size_t slen, count, off, rem;
     char __user *buf;
-    int copied;
+    long copied;
 
-    if (fd < 0 || fd >= 1024) return;
-    e = track_find((int)current_uid(), fd);
-    if (!e) return;
-    if (!g_enabled || g_updating) { track_remove((int)current_uid(), fd); return; }
-
-    if (e->kind == 7 || e->kind == 8 || e->kind >= 11) return;
-    if (!get_fake_src(e->kind, &src, &slen)) return;
+    if (fd < 0 || !READ_ONCE_INT(g_enabled)) return;
+    if (!track_get(TRACK_OWNER_ID(), fd, &kind, &off)) return;
+    if (kind == 7 || kind == 8 || kind >= 11) return;
 
     buf   = (char __user *)syscall_argn(args, 1);
     count = (size_t)syscall_argn(args, 2);
     if (!buf || count == 0) return;
 
-    off = e->offset;
+    b = acquire_active_buf();
+    if (!get_fake_src(b, kind, &src, &slen)) {
+        release_active_buf(b);
+        return;
+    }
+
     if (off >= slen) {
+        release_active_buf(b);
         args->skip_origin = 1;
         args->ret = 0;
         return;
@@ -639,10 +897,11 @@ __attribute__((used)) static void before_read(hook_fargs3_t *args, void *udata _
     rem = slen - off;
     if (count > rem) count = rem;
 
-    copied = compat_copy_to_user(buf, src + off, count);
+    copied = safe_copy_to_user_bytes(buf, src + off, count);
+    release_active_buf(b);
     if (copied <= 0) return;
 
-    e->offset = off + (size_t)copied;
+    track_set_offset(TRACK_OWNER_ID(), fd, off + (size_t)copied);
     args->skip_origin = 1;
     args->ret = copied;
 }
@@ -650,24 +909,24 @@ __attribute__((used)) static void before_read(hook_fargs3_t *args, void *udata _
 __attribute__((used)) static void after_read(hook_fargs3_t *args, void *udata __attribute__((unused)))
 {
     int fd = (int)syscall_argn(args, 0);
-    struct track_ent *e;
+    int kind;
+    size_t off;
     long ret;
     char __user *buf;
 
-    if (fd < 0 || fd >= 1024) return;
-    e = track_find((int)current_uid(), fd);
-    if (!e || !g_enabled) return;
+    if (fd < 0 || !READ_ONCE_INT(g_enabled)) return;
+    if (!track_get(TRACK_OWNER_ID(), fd, &kind, &off)) return;
 
     ret = (long)args->ret;
     if (ret <= 0) return;
     buf = (char __user *)syscall_argn(args, 1);
 
-    if (e->kind == 7) {
+    if (kind == 7) {
         mask_mounts(buf, ret);
         return;
     }
 
-    if (e->kind == 8 && g_uptime_offset_sec > 0) {
+    if (kind == 8 && off == 0 && g_uptime_offset_sec > 0) {
         char kbuf[64];
         char newbuf[64];
         long copied = compat_strncpy_from_user(kbuf, buf, ret > 63 ? 63 : ret);
@@ -676,7 +935,7 @@ __attribute__((used)) static void after_read(hook_fargs3_t *args, void *udata __
             int d1 = 0, d2 = 0;
             int i = 0, n = 0, j = 0;
             char num[32];
-            int count;
+            size_t count;
 
             if (copied > 63) copied = 63;
             kbuf[copied] = '\0';
@@ -711,11 +970,14 @@ __attribute__((used)) static void after_read(hook_fargs3_t *args, void *udata __
             }
             newbuf[j] = '\0';
 
-            count = (int)syscall_argn(args, 2);
+            count = (size_t)syscall_argn(args, 2);
             if (count > 0) {
-                int w = j > count ? count : j;
-                compat_copy_to_user(buf, newbuf, (size_t)w);
-                args->ret = w;
+                size_t w = (size_t)j > count ? count : (size_t)j;
+                long written = safe_copy_to_user_bytes(buf, newbuf, w);
+                if (written > 0) {
+                    track_set_offset(TRACK_OWNER_ID(), fd, (size_t)ret);
+                    args->ret = written;
+                }
             }
         }
     }
@@ -725,35 +987,78 @@ __attribute__((used)) static void after_read(hook_fargs3_t *args, void *udata __
 __attribute__((used)) static void before_pread(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
     int fd = (int)syscall_argn(args, 0);
-    struct track_ent *e;
+    int kind;
+    struct spoof_buffers *b;
     const char *src;
     size_t slen, count, pos;
     char __user *buf;
-    int copied;
+    long copied;
 
-    if (fd < 0 || fd >= 1024) return;
-    e = track_find((int)current_uid(), fd);
-    if (!e || !g_enabled || g_updating) return;
-    if (e->kind == 7 || e->kind == 8 || e->kind >= 11) return;
-    if (!get_fake_src(e->kind, &src, &slen)) return;
+    if (fd < 0 || !READ_ONCE_INT(g_enabled)) return;
+    if (!track_get(TRACK_OWNER_ID(), fd, &kind, NULL)) return;
+    if (kind == 7 || kind == 8 || kind >= 11) return;
 
     buf   = (char __user *)syscall_argn(args, 1);
     count = (size_t)syscall_argn(args, 2);
     pos   = (size_t)syscall_argn(args, 3);
     if (!buf || count == 0) return;
 
+    b = acquire_active_buf();
+    if (!get_fake_src(b, kind, &src, &slen)) {
+        release_active_buf(b);
+        return;
+    }
+
     if (pos >= slen) {
+        release_active_buf(b);
         args->skip_origin = 1;
         args->ret = 0;
         return;
     }
     if (count > slen - pos) count = slen - pos;
 
-    copied = compat_copy_to_user(buf, src + pos, count);
+    copied = safe_copy_to_user_bytes(buf, src + pos, count);
+    release_active_buf(b);
     if (copied <= 0) return;
 
     args->skip_origin = 1;
     args->ret = copied;
+}
+#endif
+
+#ifdef __NR_lseek
+__attribute__((used)) static void after_lseek(hook_fargs3_t *args, void *udata __attribute__((unused)))
+{
+    int fd = (int)syscall_argn(args, 0);
+    long new_off = (long)args->ret;
+    int kind;
+    if (fd >= 0 && new_off >= 0 && READ_ONCE_INT(g_enabled)) {
+        if (track_get(TRACK_OWNER_ID(), fd, &kind, NULL)) {
+            track_set_offset(TRACK_OWNER_ID(), fd, (size_t)new_off);
+        }
+    }
+}
+#endif
+
+#ifdef __NR_dup
+__attribute__((used)) static void after_dup(hook_fargs1_t *args, void *udata __attribute__((unused)))
+{
+    int oldfd = (int)syscall_argn(args, 0);
+    int newfd = (int)args->ret;
+    if (oldfd >= 0 && newfd >= 0) {
+        track_dup(TRACK_OWNER_ID(), oldfd, newfd);
+    }
+}
+#endif
+
+#ifdef __NR_dup3
+__attribute__((used)) static void after_dup3(hook_fargs3_t *args, void *udata __attribute__((unused)))
+{
+    int oldfd = (int)syscall_argn(args, 0);
+    int newfd = (int)args->ret;
+    if (oldfd >= 0 && newfd >= 0) {
+        track_dup(TRACK_OWNER_ID(), oldfd, newfd);
+    }
 }
 #endif
 
@@ -767,13 +1072,13 @@ __attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *ud
     long ret;
     char __user *dirp;
     int filter_type;
-    struct track_ent *e;
+    int kind;
     long in_off = 0;
     long out_off = 0;
     unsigned char hdr[19];
     char name[256];
 
-    if (!g_enabled || g_updating || !is_uid_app()) return;
+    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
 
     ret = (long)args->ret;
     if (ret <= 0) return;
@@ -782,11 +1087,10 @@ __attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *ud
     dirp = (char __user *)syscall_argn(args, 1);
     if (!dirp) return;
 
-    e = track_find((int)current_uid(), fd);
-    if (e && e->kind >= 11) {
-        filter_type = e->kind - 10;
+    if (track_get(TRACK_OWNER_ID(), fd, &kind, NULL) && kind >= 11) {
+        filter_type = kind - 10; /* 1=/data, 2=/sdcard.., 3=bin, 4=/vendor/etc */
     } else {
-        filter_type = 4;
+        filter_type = 0; /* hanya is_rom_dirent */
     }
 
     while (in_off + 19 <= ret) {
@@ -802,9 +1106,12 @@ __attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *ud
 
         namelen = reclen - 19;
         if (namelen > 255) namelen = 255;
+
+        name[0] = '\0';
         r = compat_strncpy_from_user(name, dirp + in_off + 19, namelen);
         if (r < 0) break;
-        name[namelen] = '\0';
+        if ((size_t)r < sizeof(name)) name[r] = '\0';
+        else name[sizeof(name) - 1] = '\0';
 
         hide = should_hide_dirent(name, filter_type);
 
@@ -826,6 +1133,10 @@ __attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *ud
         in_off += (long)reclen;
     }
 
+    /*
+     * Batasan hook after_getdents64: jika seluruh entri di batch ini disembunyikan (out_off == 0),
+     * args->ret = 0 akan dianggap EOF oleh userspace karena hook tidak me-reissue getdents64.
+     */
     if (in_off > 0) {
         args->ret = out_off;
     }
@@ -833,16 +1144,16 @@ __attribute__((used)) static void after_getdents64(hook_fargs3_t *args, void *ud
 #endif
 
 // ==========================================
-// CLOCK_GETTIME (UPTIME SPOOF AMAN)
+// CLOCK_GETTIME (UPTIME SPOOF)
 // ==========================================
 #ifdef __NR_clock_gettime
 __attribute__((used)) static void before_clock_gettime(hook_fargs2_t *args, void *udata __attribute__((unused)))
 {
     args->local.data0 = 0;
-    if (!g_enabled || g_uptime_offset_sec == 0 || !is_uid_app()) return;
+    if (!READ_ONCE_INT(g_enabled) || g_uptime_offset_sec == 0 || !is_uid_app()) return;
     {
         int clockid = (int)syscall_argn(args, 0);
-        if (clockid == 1 || clockid == 7) {
+        if (clockid == 1 || clockid == 4 || clockid == 6 || clockid == 7) {
             args->local.data0 = (long)syscall_argn(args, 1);
         }
     }
@@ -850,6 +1161,7 @@ __attribute__((used)) static void before_clock_gettime(hook_fargs2_t *args, void
 
 __attribute__((used)) static void after_clock_gettime(hook_fargs2_t *args, void *udata __attribute__((unused)))
 {
+#if __SIZEOF_LONG__ == 8
     void __user *user_tp = (void __user *)args->local.data0;
     long ktp[2];
 
@@ -857,6 +1169,9 @@ __attribute__((used)) static void after_clock_gettime(hook_fargs2_t *args, void 
     if (my_copy_from_user_bin(ktp, user_tp, sizeof(ktp)) != (long)sizeof(ktp)) return;
     ktp[0] += g_uptime_offset_sec;
     compat_copy_to_user(user_tp, ktp, sizeof(ktp));
+#else
+    (void)args;
+#endif
 }
 #endif
 
@@ -864,10 +1179,10 @@ __attribute__((used)) static void after_clock_gettime(hook_fargs2_t *args, void 
 __attribute__((used)) static void before_clock_gettime64(hook_fargs2_t *args, void *udata __attribute__((unused)))
 {
     args->local.data0 = 0;
-    if (!g_enabled || g_uptime_offset_sec == 0 || !is_uid_app()) return;
+    if (!READ_ONCE_INT(g_enabled) || g_uptime_offset_sec == 0 || !is_uid_app()) return;
     {
         int clockid = (int)syscall_argn(args, 0);
-        if (clockid == 1 || clockid == 7) {
+        if (clockid == 1 || clockid == 4 || clockid == 6 || clockid == 7) {
             args->local.data0 = (long)syscall_argn(args, 1);
         }
     }
@@ -876,7 +1191,7 @@ __attribute__((used)) static void before_clock_gettime64(hook_fargs2_t *args, vo
 __attribute__((used)) static void after_clock_gettime64(hook_fargs2_t *args, void *udata __attribute__((unused)))
 {
     void __user *user_tp = (void __user *)args->local.data0;
-    long ktp[2];
+    long long ktp[2];
 
     if (!user_tp || (long)args->ret != 0) return;
     if (my_copy_from_user_bin(ktp, user_tp, sizeof(ktp)) != (long)sizeof(ktp)) return;
@@ -888,8 +1203,8 @@ __attribute__((used)) static void after_clock_gettime64(hook_fargs2_t *args, voi
 __attribute__((used)) static void before_close(hook_fargs1_t *args, void *udata __attribute__((unused)))
 {
     int fd = (int)syscall_argn(args, 0);
-    if (fd >= 0 && fd < 1024) {
-        track_remove((int)current_uid(), fd);
+    if (fd >= 0) {
+        track_remove(TRACK_OWNER_ID(), fd);
     }
 }
 
@@ -897,21 +1212,26 @@ __attribute__((used)) static void after_uname(hook_fargs1_t *args, void *udata _
 {
     long ret;
     struct my_utsname __user *name;
+    struct spoof_buffers *b;
     char buf[65];
     size_t i, len;
 
-    if (!g_enabled) return;
+    if (!READ_ONCE_INT(g_enabled)) return;
     ret = (long)args->ret;
     name = (struct my_utsname __user *)syscall_argn(args, 0);
     if (ret != 0 || !name) return;
 
-    if (g_krelease[0]) {
-        len = my_strlen(g_krelease);
+    b = acquire_active_buf();
+
+    if (b->krelease[0]) {
+        len = my_strlen(b->krelease);
         if (len > 64) len = 64;
         for (i = 0; i < 65; i++) buf[i] = 0;
-        for (i = 0; i < len; i++) buf[i] = g_krelease[i];
+        for (i = 0; i < len; i++) buf[i] = b->krelease[i];
         compat_copy_to_user(name->release, buf, sizeof(buf));
     }
+    release_active_buf(b);
+
     {
         const char *v = "#1 SMP PREEMPT";
         len = my_strlen(v);
@@ -923,7 +1243,7 @@ __attribute__((used)) static void after_uname(hook_fargs1_t *args, void *udata _
 
 __attribute__((used)) static void before_faccessat(hook_fargs3_t *args, void *udata __attribute__((unused)))
 {
-    if (!g_enabled || !is_uid_app()) return;
+    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
     if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
         args->skip_origin = 1;
         args->ret = -2;
@@ -933,7 +1253,7 @@ __attribute__((used)) static void before_faccessat(hook_fargs3_t *args, void *ud
 #ifdef __NR_faccessat2
 __attribute__((used)) static void before_faccessat2(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
-    if (!g_enabled || !is_uid_app()) return;
+    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
     if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
         args->skip_origin = 1;
         args->ret = -2;
@@ -944,7 +1264,7 @@ __attribute__((used)) static void before_faccessat2(hook_fargs4_t *args, void *u
 #ifdef KPM_NR_FSTATAT
 __attribute__((used)) static void before_fstatat(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
-    if (!g_enabled || !is_uid_app()) return;
+    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
     if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
         args->skip_origin = 1;
         args->ret = -2;
@@ -955,7 +1275,7 @@ __attribute__((used)) static void before_fstatat(hook_fargs4_t *args, void *udat
 #ifdef __NR_readlinkat
 __attribute__((used)) static void before_readlinkat(hook_fargs4_t *args, void *udata __attribute__((unused)))
 {
-    if (!g_enabled || !is_uid_app()) return;
+    if (!READ_ONCE_INT(g_enabled) || !is_uid_app()) return;
     if (is_hidden_rom_user_path((const char __user *)syscall_argn(args, 1))) {
         args->skip_origin = 1;
         args->ret = -2;
@@ -970,34 +1290,60 @@ __attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user 
 {
     if (!ctl_args) { reply_user(out_msg, outlen, "ERR: empty args"); return -1; }
 
-    if (my_streq(ctl_args, "on"))  { g_enabled = 1; reply_user(out_msg, outlen, "spoof: ON");  return 0; }
-    if (my_streq(ctl_args, "off")) { g_enabled = 0; reply_user(out_msg, outlen, "spoof: OFF"); return 0; }
+    if (my_streq(ctl_args, "on"))  { WRITE_ONCE_INT(g_enabled, 1); reply_user(out_msg, outlen, "spoof: ON");  return 0; }
+    if (my_streq(ctl_args, "off")) { WRITE_ONCE_INT(g_enabled, 0); reply_user(out_msg, outlen, "spoof: OFF"); return 0; }
+
+    if (my_streq(ctl_args, "probe-copy")) {
+        char msg[64];
+        long r = (out_msg && outlen >= 4) ? compat_copy_to_user(out_msg, "TEST", 4) : -1;
+        long v = r < 0 ? -r : r;
+        char num[24];
+        int n = 0, j;
+
+        msg[0] = '\0';
+        my_strlcat(msg, "probe-copy ret=", sizeof(msg));
+        if (r < 0) my_strlcat(msg, "-", sizeof(msg));
+        if (v == 0) num[n++] = '0';
+        while (v > 0 && n < (int)sizeof(num)) {
+            num[n++] = (char)('0' + (v % 10));
+            v /= 10;
+        }
+        j = (int)my_strlen(msg);
+        while (n > 0 && j < (int)sizeof(msg) - 1) msg[j++] = num[--n];
+        msg[j] = '\0';
+
+        reply_user(out_msg, outlen, msg);
+        return 0;
+    }
 
     if (my_streq(ctl_args, "status")) {
         char msg[256];
         msg[0] = '\0';
-        my_strlcat(msg, g_enabled ? "ON|" : "OFF|", sizeof(msg));
-        my_strlcat(msg, g_brand, sizeof(msg));
+        while (__atomic_test_and_set(&g_profile_lock, __ATOMIC_ACQUIRE)) {}
+        my_strlcat(msg, READ_ONCE_INT(g_enabled) ? "ON|" : "OFF|", sizeof(msg));
+        my_strlcat(msg, g_prof.brand, sizeof(msg));
         my_strlcat(msg, "|", sizeof(msg));
-        my_strlcat(msg, g_model, sizeof(msg));
+        my_strlcat(msg, g_prof.model, sizeof(msg));
         my_strlcat(msg, "|", sizeof(msg));
-        my_strlcat(msg, g_soc_machine, sizeof(msg));
-        my_strlcat(msg, g_block_vendor_camera ? "|cam=on" : "|cam=off", sizeof(msg));
+        my_strlcat(msg, g_prof.soc_machine, sizeof(msg));
+        __atomic_clear(&g_profile_lock, __ATOMIC_RELEASE);
+        my_strlcat(msg, READ_ONCE_INT(g_block_vendor_camera) ? "|cam=on" : "|cam=off", sizeof(msg));
         my_strlcat(msg, "|uptime=on|pathhide=on", sizeof(msg));
         reply_user(out_msg, outlen, msg);
         return 0;
     }
 
-    if (my_streq(ctl_args, "camera-block on"))  { g_block_vendor_camera = 1; reply_user(out_msg, outlen, "OK"); return 0; }
-    if (my_streq(ctl_args, "camera-block off")) { g_block_vendor_camera = 0; reply_user(out_msg, outlen, "OK"); return 0; }
+    if (my_streq(ctl_args, "camera-block on"))  { WRITE_ONCE_INT(g_block_vendor_camera, 1); reply_user(out_msg, outlen, "OK"); return 0; }
+    if (my_streq(ctl_args, "camera-block off")) { WRITE_ONCE_INT(g_block_vendor_camera, 0); reply_user(out_msg, outlen, "OK"); return 0; }
 
     if (my_strncmp(ctl_args, "set|", 4) == 0) {
-        if (parse_and_set_profile(ctl_args + 4) == 0) {
-            g_enabled = 1;
+        int r = parse_and_set_profile(ctl_args + 4);
+        if (r == 0) {
+            WRITE_ONCE_INT(g_enabled, 1);
             reply_user(out_msg, outlen, "OK");
             return 0;
         }
-        reply_user(out_msg, outlen, "ERR: bad format");
+        reply_user(out_msg, outlen, r == -2 ? "ERR: busy, retry" : "ERR: bad format");
         return -1;
     }
 
@@ -1008,7 +1354,10 @@ __attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user 
 __attribute__((used)) static long spoof_init(const char *args, const char *event __attribute__((unused)), void *reserved __attribute__((unused)))
 {
     generate_uptime_offset();
-    rebuild_spoof_buffers();
+    while (__atomic_test_and_set(&g_profile_lock, __ATOMIC_ACQUIRE)) {}
+    rebuild_spoof_buffers_locked(&g_prof);
+    __atomic_clear(&g_profile_lock, __ATOMIC_RELEASE);
+
     if (args && my_strncmp(args, "set|", 4) == 0) {
         parse_and_set_profile(args + 4);
     }
@@ -1020,6 +1369,15 @@ __attribute__((used)) static long spoof_init(const char *args, const char *event
     hook_syscalln(__NR_read, 3, before_read, after_read, NULL);
 #ifdef KPM_NR_PREAD
     hook_syscalln(KPM_NR_PREAD, 4, before_pread, NULL, NULL);
+#endif
+#ifdef __NR_lseek
+    hook_syscalln(__NR_lseek, 3, NULL, after_lseek, NULL);
+#endif
+#ifdef __NR_dup
+    hook_syscalln(__NR_dup, 1, NULL, after_dup, NULL);
+#endif
+#ifdef __NR_dup3
+    hook_syscalln(__NR_dup3, 3, NULL, after_dup3, NULL);
 #endif
 #ifdef __NR_getdents64
     hook_syscalln(__NR_getdents64, 3, NULL, after_getdents64, NULL);
@@ -1054,6 +1412,15 @@ __attribute__((used)) static long spoof_exit(void *reserved __attribute__((unuse
     unhook_syscalln(__NR_read, before_read, after_read);
 #ifdef KPM_NR_PREAD
     unhook_syscalln(KPM_NR_PREAD, before_pread, NULL);
+#endif
+#ifdef __NR_lseek
+    unhook_syscalln(__NR_lseek, NULL, after_lseek);
+#endif
+#ifdef __NR_dup
+    unhook_syscalln(__NR_dup, NULL, after_dup);
+#endif
+#ifdef __NR_dup3
+    unhook_syscalln(__NR_dup3, NULL, after_dup3);
 #endif
 #ifdef __NR_getdents64
     unhook_syscalln(__NR_getdents64, NULL, after_getdents64);
