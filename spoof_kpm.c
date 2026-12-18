@@ -7,7 +7,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.9.6");
+KPM_VERSION("1.9.7");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("user");
 KPM_DESCRIPTION("System and hardware spoofer");
@@ -25,6 +25,8 @@ KPM_DESCRIPTION("System and hardware spoofer");
 
 #define READ_ONCE_INT(x)      (*(const volatile int *)&(x))
 #define WRITE_ONCE_INT(x, v)  (*(volatile int *)&(x) = (v))
+#define READ_ONCE_U32(x)      (*(const volatile unsigned int *)&(x))
+#define WRITE_ONCE_U32(x, v)  (*(volatile unsigned int *)&(x) = (v))
 
 #ifdef __NR_newfstatat
 #define KPM_NR_FSTATAT __NR_newfstatat
@@ -178,6 +180,19 @@ static void my_strlcat(char *dst, const char *src, size_t size)
     my_strlcpy(dst + dlen, src, size - dlen);
 }
 
+static int my_parse_uint(const char *s, unsigned int *out)
+{
+    unsigned int val = 0;
+    if (!s || !*s) return -1;
+    while (*s) {
+        if (*s < '0' || *s > '9') return -1;
+        val = val * 10U + (unsigned int)(*s - '0');
+        s++;
+    }
+    *out = val;
+    return 0;
+}
+
 static long safe_copy_to_user_bytes(void __user *dst, const void *src, size_t count)
 {
     long r = compat_copy_to_user(dst, src, count);
@@ -281,10 +296,26 @@ static int is_system_path(const char *p)
     return 0;
 }
 
+#define MAX_ALLOW_UIDS 8
+static unsigned int g_allow_uids[MAX_ALLOW_UIDS];
+static volatile int g_allow_uid_cnt = 0;
+
+static int is_uid_allowed(unsigned int uid)
+{
+    int i, cnt = a32_load_acq(&g_allow_uid_cnt);
+    if (cnt > MAX_ALLOW_UIDS) cnt = MAX_ALLOW_UIDS;
+    for (i = 0; i < cnt; i++) {
+        if (READ_ONCE_U32(g_allow_uids[i]) == uid) return 1;
+    }
+    return 0;
+}
+
 static int is_uid_app(void)
 {
     unsigned int uid = (unsigned int)current_uid();
-    return (uid % 100000U) >= 10000U;
+    if ((uid % 100000U) < 10000U) return 0;
+    if (is_uid_allowed(uid)) return 0;
+    return 1;
 }
 
 // ==========================================
@@ -1365,6 +1396,42 @@ __attribute__((used)) static long spoof_ctl0(const char *ctl_args, char *__user 
         msg[j] = '\0';
 
         reply_user(out_msg, outlen, msg);
+        return 0;
+    }
+
+    if (my_strncmp(ctl_args, "allow-uid|", 10) == 0) {
+        unsigned int uid = 0;
+        int i, cnt;
+        if (my_parse_uint(ctl_args + 10, &uid) != 0) {
+            reply_user(out_msg, outlen, "ERR: bad uid");
+            return -1;
+        }
+        while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
+        cnt = a32_load_acq(&g_allow_uid_cnt);
+        for (i = 0; i < cnt && i < MAX_ALLOW_UIDS; i++) {
+            if (READ_ONCE_U32(g_allow_uids[i]) == uid) {
+                a32_store_rel(&g_profile_lock, 0);
+                reply_user(out_msg, outlen, "OK");
+                return 0;
+            }
+        }
+        if (cnt >= MAX_ALLOW_UIDS) {
+            a32_store_rel(&g_profile_lock, 0);
+            reply_user(out_msg, outlen, "ERR: allow list full");
+            return -1;
+        }
+        WRITE_ONCE_U32(g_allow_uids[cnt], uid);
+        a32_store_rel(&g_allow_uid_cnt, cnt + 1);
+        a32_store_rel(&g_profile_lock, 0);
+        reply_user(out_msg, outlen, "OK");
+        return 0;
+    }
+
+    if (my_streq(ctl_args, "clear-uid")) {
+        while (!a32_cas_acq(&g_profile_lock, 0, 1)) {}
+        a32_store_rel(&g_allow_uid_cnt, 0);
+        a32_store_rel(&g_profile_lock, 0);
+        reply_user(out_msg, outlen, "OK");
         return 0;
     }
 
