@@ -7,7 +7,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.9.8");
+KPM_VERSION("1.9.9");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("user");
 KPM_DESCRIPTION("System and hardware spoofer");
@@ -237,6 +237,58 @@ static const char *android_ver_to_sdk(const char *ver)
     if (my_streq(ver, "8.1") || my_streq(ver, "8.1.0")) return "27";
     if (my_streq(ver, "8.0") || my_streq(ver, "8.0.0")) return "26";
     return "29";
+}
+
+struct cpu_topo {
+    int big_start;
+    const char *l_imp;
+    const char *l_var;
+    const char *l_part;
+    const char *l_rev;
+    const char *b_imp;
+    const char *b_var;
+    const char *b_part;
+    const char *b_rev;
+};
+
+static void get_cpu_topology(const char *soc, struct cpu_topo *t)
+{
+    /* Default: SDM660 / SDM636 / SDM632 / SM6125 (Kryo 260) */
+    t->big_start = 4;
+    t->l_imp = "0x51"; t->l_var = "0xa"; t->l_part = "0x801"; t->l_rev = "2";
+    t->b_imp = "0x51"; t->b_var = "0xa"; t->b_part = "0x800"; t->b_rev = "2";
+
+    if (!soc) return;
+
+    if (my_streq(soc, "SDM439") || my_streq(soc, "SDM450")) {
+        t->big_start = 8;
+        t->l_imp = "0x41"; t->l_var = "0x0"; t->l_part = "0xd03"; t->l_rev = "4";
+        t->b_imp = "0x41"; t->b_var = "0x0"; t->b_part = "0xd03"; t->b_rev = "4";
+    } else if (my_streq(soc, "SM4250")) {
+        t->big_start = 4;
+        t->l_imp = "0x51"; t->l_var = "0x7"; t->l_part = "0x803"; t->l_rev = "12";
+        t->b_imp = "0x51"; t->b_var = "0x6"; t->b_part = "0x802"; t->b_rev = "13";
+    } else if (my_streq(soc, "SDM710") || my_streq(soc, "SDM712")) {
+        t->big_start = 6;
+        t->l_imp = "0x51"; t->l_var = "0x7"; t->l_part = "0x803"; t->l_rev = "12";
+        t->b_imp = "0x51"; t->b_var = "0x6"; t->b_part = "0x802"; t->b_rev = "13";
+    } else if (my_streq(soc, "SDM845")) {
+        t->big_start = 4;
+        t->l_imp = "0x51"; t->l_var = "0x7"; t->l_part = "0x803"; t->l_rev = "12";
+        t->b_imp = "0x51"; t->b_var = "0x6"; t->b_part = "0x802"; t->b_rev = "13";
+    } else if (my_streq(soc, "SM6150") || my_streq(soc, "SM7150") || my_streq(soc, "SM7125")) {
+        t->big_start = 6;
+        t->l_imp = "0x51"; t->l_var = "0xd"; t->l_part = "0x805"; t->l_rev = "14";
+        t->b_imp = "0x51"; t->b_var = "0xd"; t->b_part = "0x804"; t->b_rev = "14";
+    } else if (my_streq(soc, "SM7250")) {
+        t->big_start = 6;
+        t->l_imp = "0x51"; t->l_var = "0xf"; t->l_part = "0x805"; t->l_rev = "0";
+        t->b_imp = "0x51"; t->b_var = "0xe"; t->b_part = "0x804"; t->b_rev = "0";
+    } else if (my_streq(soc, "SM8150")) {
+        t->big_start = 4;
+        t->l_imp = "0x51"; t->l_var = "0xd"; t->l_part = "0x805"; t->l_rev = "14";
+        t->b_imp = "0x51"; t->b_var = "0xd"; t->b_part = "0x804"; t->b_rev = "14";
+    }
 }
 
 static long safe_copy_to_user_bytes(void __user *dst, const void *src, size_t count)
@@ -606,6 +658,7 @@ static struct spoof_buffers *pick_free_buf_slot(void)
 static int rebuild_spoof_buffers_locked(const struct spoof_profile *p)
 {
     struct spoof_buffers *b = pick_free_buf_slot();
+    struct cpu_topo topo;
     char bld_id[64];
     char inc_ver[64];
     const char *sdk_ver;
@@ -614,6 +667,7 @@ static int rebuild_spoof_buffers_locked(const struct spoof_profile *p)
 
     extract_fp_parts(p->fingerprint, bld_id, sizeof(bld_id), inc_ver, sizeof(inc_ver));
     sdk_ver = android_ver_to_sdk(p->android_ver);
+    get_cpu_topology(p->soc_machine, &topo);
 
     b->build_prop[0] = '\0';
     my_strlcat(b->build_prop, "ro.build.id=", sizeof(b->build_prop));
@@ -679,17 +733,23 @@ static int rebuild_spoof_buffers_locked(const struct spoof_profile *p)
     b->cpuinfo[0] = '\0';
     for (core = 0; core < 8; core++) {
         char num[2];
+        int is_big = (core >= topo.big_start);
         num[0] = (char)('0' + core);
         num[1] = '\0';
         my_strlcat(b->cpuinfo, "processor\t: ", sizeof(b->cpuinfo));
         my_strlcat(b->cpuinfo, num, sizeof(b->cpuinfo));
         my_strlcat(b->cpuinfo, "\nBogoMIPS\t: 38.40\n", sizeof(b->cpuinfo));
         my_strlcat(b->cpuinfo, "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32\n", sizeof(b->cpuinfo));
-        my_strlcat(b->cpuinfo, "CPU implementer\t: 0x51\n", sizeof(b->cpuinfo));
-        my_strlcat(b->cpuinfo, "CPU architecture: 8\n", sizeof(b->cpuinfo));
-        my_strlcat(b->cpuinfo, "CPU variant\t: 0xa\n", sizeof(b->cpuinfo));
-        my_strlcat(b->cpuinfo, core < 4 ? "CPU part\t: 0x801\n" : "CPU part\t: 0x800\n", sizeof(b->cpuinfo));
-        my_strlcat(b->cpuinfo, "CPU revision\t: 2\n\n", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "CPU implementer\t: ", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, is_big ? topo.b_imp : topo.l_imp, sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "\nCPU architecture: 8\n", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "CPU variant\t: ", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, is_big ? topo.b_var : topo.l_var, sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "\nCPU part\t: ", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, is_big ? topo.b_part : topo.l_part, sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "\nCPU revision\t: ", sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, is_big ? topo.b_rev : topo.l_rev, sizeof(b->cpuinfo));
+        my_strlcat(b->cpuinfo, "\n\n", sizeof(b->cpuinfo));
     }
     my_strlcat(b->cpuinfo, "Hardware\t: Qualcomm Technologies, Inc ", sizeof(b->cpuinfo));
     my_strlcat(b->cpuinfo, p->soc_machine, sizeof(b->cpuinfo));
