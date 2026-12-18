@@ -7,7 +7,7 @@
 #include <uapi/asm-generic/unistd.h>
 
 KPM_NAME("kpm-spoofer");
-KPM_VERSION("1.9.7");
+KPM_VERSION("1.9.8");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("user");
 KPM_DESCRIPTION("System and hardware spoofer");
@@ -193,6 +193,52 @@ static int my_parse_uint(const char *s, unsigned int *out)
     return 0;
 }
 
+static void extract_fp_parts(const char *fp, char *bld_out, size_t bld_cap, char *inc_out, size_t inc_cap)
+{
+    const char *p = fp;
+    size_t j;
+
+    my_strlcpy(bld_out, "QKQ1.190910.002", bld_cap);
+    my_strlcpy(inc_out, "1", inc_cap);
+    if (!fp) return;
+
+    while (*p && *p != ':') p++;
+    if (*p != ':') return;
+    p++;
+    while (*p && *p != '/') p++;
+    if (*p != '/') return;
+    p++;
+
+    j = 0;
+    while (*p && *p != '/') {
+        if (j + 1 < bld_cap) bld_out[j++] = *p;
+        p++;
+    }
+    if (j > 0) bld_out[j] = '\0';
+    if (*p != '/') return;
+    p++;
+
+    j = 0;
+    while (*p && *p != ':') {
+        if (j + 1 < inc_cap) inc_out[j++] = *p;
+        p++;
+    }
+    if (j > 0) inc_out[j] = '\0';
+}
+
+static const char *android_ver_to_sdk(const char *ver)
+{
+    if (my_streq(ver, "10")) return "29";
+    if (my_streq(ver, "11")) return "30";
+    if (my_streq(ver, "12")) return "31";
+    if (my_streq(ver, "13")) return "33";
+    if (my_streq(ver, "14")) return "34";
+    if (my_streq(ver, "9"))  return "28";
+    if (my_streq(ver, "8.1") || my_streq(ver, "8.1.0")) return "27";
+    if (my_streq(ver, "8.0") || my_streq(ver, "8.0.0")) return "26";
+    return "29";
+}
+
 static long safe_copy_to_user_bytes(void __user *dst, const void *src, size_t count)
 {
     long r = compat_copy_to_user(dst, src, count);
@@ -205,7 +251,6 @@ static long safe_copy_to_user_bytes(void __user *dst, const void *src, size_t co
 #endif
 }
 
-// Fallback baca binary dari userspace jika compat_copy_from_user tidak tersedia di <kputils.h>
 static long my_copy_from_user_bin(void *dst, const void __user *src, size_t n)
 {
     unsigned char *d = (unsigned char *)dst;
@@ -220,7 +265,6 @@ static long my_copy_from_user_bin(void *dst, const void __user *src, size_t n)
     return (long)n;
 }
 
-// Normalisasi path: lipat "//", "/./", dan selesaikan "/../"
 static void normalize_path(char *p)
 {
     size_t r = 0, w = 0;
@@ -346,7 +390,7 @@ struct spoof_profile {
 
 struct spoof_buffers {
     volatile int readers;
-    char   build_prop[1024];
+    char   build_prop[2048];
     size_t build_prop_len;
     char   proc_version[256];
     size_t proc_version_len;
@@ -458,7 +502,6 @@ static void track_add(int owner, int fd, int kind)
             }
         }
 
-        // Evict satu slot jika penuh
         {
             int idx = a32_fetch_add(&g_track_evict, 1) & (TRACK_CAP - 1);
             if (a32_cas_acq(&g_track[idx].state, SLOT_READY, SLOT_BUSY)) {
@@ -563,23 +606,53 @@ static struct spoof_buffers *pick_free_buf_slot(void)
 static int rebuild_spoof_buffers_locked(const struct spoof_profile *p)
 {
     struct spoof_buffers *b = pick_free_buf_slot();
+    char bld_id[64];
+    char inc_ver[64];
+    const char *sdk_ver;
     int core;
-    if (!b) return -2; /* no free slot */
+    if (!b) return -2;
+
+    extract_fp_parts(p->fingerprint, bld_id, sizeof(bld_id), inc_ver, sizeof(inc_ver));
+    sdk_ver = android_ver_to_sdk(p->android_ver);
 
     b->build_prop[0] = '\0';
-    my_strlcat(b->build_prop, "ro.product.brand=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "ro.build.id=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, bld_id, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.build.display.id=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, inc_ver, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.build.version.incremental=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, inc_ver, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.build.version.sdk=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, sdk_ver, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.build.version.release=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->android_ver, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.product.brand=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->brand, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.product.manufacturer=", sizeof(b->build_prop));
     my_strlcat(b->build_prop, p->brand, sizeof(b->build_prop));
     my_strlcat(b->build_prop, "\nro.product.model=", sizeof(b->build_prop));
     my_strlcat(b->build_prop, p->model, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.product.name=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->device, sizeof(b->build_prop));
     my_strlcat(b->build_prop, "\nro.product.device=", sizeof(b->build_prop));
     my_strlcat(b->build_prop, p->device, sizeof(b->build_prop));
-    my_strlcat(b->build_prop, "\nro.build.version.release=", sizeof(b->build_prop));
-    my_strlcat(b->build_prop, p->android_ver, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.build.product=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->device, sizeof(b->build_prop));
     my_strlcat(b->build_prop, "\nro.build.fingerprint=", sizeof(b->build_prop));
     my_strlcat(b->build_prop, p->fingerprint, sizeof(b->build_prop));
-    my_strlcat(b->build_prop, "\nro.build.flavor=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\nro.build.description=", sizeof(b->build_prop));
     my_strlcat(b->build_prop, p->device, sizeof(b->build_prop));
-    my_strlcat(b->build_prop, "-user\nro.build.tags=release-keys\nro.build.type=user\nro.build.user=android-build\n", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "-user ", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->android_ver, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, " ", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, bld_id, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, " ", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, inc_ver, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, " release-keys\nro.build.flavor=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->device, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "-user\nro.build.tags=release-keys\nro.build.type=user\nro.build.user=android-build\nro.build.characteristics=default\nro.board.platform=", sizeof(b->build_prop));
+    my_strlcat(b->build_prop, p->soc_machine, sizeof(b->build_prop));
+    my_strlcat(b->build_prop, "\n", sizeof(b->build_prop));
     b->build_prop_len = my_strlen(b->build_prop);
 
     b->proc_version[0] = '\0';
